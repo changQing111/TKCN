@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast read-only mmap querying of panel 31-mers against sample KMC databases.
+"""Fast read-only mmap querying of panel k-mers against sample KMC databases.
 
 Replaces building a panel KMC database and running `kmc_tools simple intersect`
 + `kmc_tools transform dump` by invoking `query_mmap` directly on sample reads
@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import csv
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -25,10 +26,16 @@ FALLBACK_QUERY_MMAP = (
 )
 
 
-def canonical_kmer(seq):
+def canonical_kmer(seq, expected_k=None):
     seq = seq.strip().upper()
-    if len(seq) != 31 or set(seq) - set("ACGT"):
-        raise ValueError("Expected an ACGT 31-mer, got: {!r}".format(seq))
+    if not seq or set(seq) - set("ACGT"):
+        raise ValueError("Expected an ACGT k-mer, got: {!r}".format(seq))
+    if expected_k is not None and len(seq) != expected_k:
+        raise ValueError(
+            "Expected an ACGT {}-mer, got length {}: {!r}".format(
+                expected_k, len(seq), seq
+            )
+        )
     rc = seq.translate(COMPLEMENT)[::-1]
     return seq if seq <= rc else rc
 
@@ -44,10 +51,7 @@ def normalize_db_prefix(raw_prefix):
 
 def infer_sample_name(db_prefix):
     name = normalize_db_prefix(db_prefix).name
-    for suffix in (".reads.k31", ".k31"):
-        if name.endswith(suffix):
-            name = name[: -len(suffix)]
-            break
+    name = re.sub(r"(?:\.reads)?\.k\d+$", "", name)
     if not name:
         raise ValueError("Cannot infer sample name from DB prefix: {}".format(db_prefix))
     return name
@@ -138,6 +142,7 @@ def prepare_panel_fasta(panel_path, tmp_dir):
         col_index = lowered.index("sequence")
         start_idx = 1
 
+    expected_k = None
     for line_no, line in enumerate(lines[start_idx:], start=start_idx + 1):
         cols = line.split("\t")
         if col_index >= len(cols):
@@ -146,12 +151,15 @@ def prepare_panel_fasta(panel_path, tmp_dir):
                     panel_path, line_no, col_index + 1
                 )
             )
-        kmers.add(canonical_kmer(cols[col_index]))
+        seq = canonical_kmer(cols[col_index], expected_k=expected_k)
+        if expected_k is None:
+            expected_k = len(seq)
+        kmers.add(seq)
 
     if not kmers:
         raise ValueError("No k-mers found in panel TSV: {}".format(panel_path))
 
-    fasta_path = Path(tmp_dir) / "panel_queries.k31.fa"
+    fasta_path = Path(tmp_dir) / "panel_queries.k{}.fa".format(expected_k)
     with fasta_path.open("w") as out:
         for idx, seq in enumerate(sorted(kmers), start=1):
             out.write(">panel_{:07d}\n{}\n".format(idx, seq))
@@ -164,6 +172,7 @@ def load_membership(path):
         raise FileNotFoundError("Membership TSV not found: {}".format(path))
     gene_kmers = defaultdict(set)
     gene_roles = {}
+    expected_k = None
     with path.open(newline="") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         required = {"kmer", "gene_id"}
@@ -179,7 +188,9 @@ def load_membership(path):
             row_count += 1
             gene_id = row["gene_id"].strip()
             validate_safe_component(gene_id, "gene_id")
-            kmer = canonical_kmer(row["kmer"])
+            kmer = canonical_kmer(row["kmer"], expected_k=expected_k)
+            if expected_k is None:
+                expected_k = len(kmer)
             role = row["role"].strip() if has_role and row.get("role") else "panel"
             validate_safe_component(role, "role")
             if gene_id in gene_roles and gene_roles[gene_id] != role:
@@ -289,6 +300,7 @@ def run_query_mmap(query_mmap_bin, db_prefix, panel_fasta, raw_out=None):
     )
 
     counts = {}
+    kmer_length = None
     stored_min_count = None
     counter_bytes = None
     raw_handle = None
@@ -326,7 +338,9 @@ def run_query_mmap(query_mmap_bin, db_prefix, panel_fasta, raw_out=None):
                 raise RuntimeError(
                     "Malformed query_mmap line {}: {!r}".format(line_no, line)
                 )
-            seq = canonical_kmer(fields[1])
+            seq = canonical_kmer(fields[1], expected_k=kmer_length)
+            if kmer_length is None:
+                kmer_length = len(seq)
             count = int(fields[2])
             min_c = int(fields[3])
             c_bytes = int(fields[4])
@@ -505,9 +519,9 @@ def process_one_sample(
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=(
-            "Query a canonical 31-mer sample reads KMC database directly against "
-            "a panel FASTA/TSV using read-only mmap (`query_mmap`) and write "
-            "TKCN-compatible headerless `*.realcount.tsv` count tables."
+            "Query a canonical sample reads KMC database (any k supported by KMC) "
+            "directly against a panel FASTA/TSV using read-only mmap (`query_mmap`) "
+            "and write TKCN-compatible headerless `*.realcount.tsv` count tables."
         )
     )
     db_group = parser.add_mutually_exclusive_group(required=True)

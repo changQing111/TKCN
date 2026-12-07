@@ -41,23 +41,27 @@ def rc(seq):
     return seq.translate(str.maketrans("ACGT", "TGCA"))[::-1]
 
 
-def make_unique_31mers(n, seed=42):
-    # Deterministic distinct 31-mers with no collisions across canonical forms.
+def make_unique_kmers(n, k=31, seed=42):
+    # Deterministic distinct k-mers with no collisions across canonical forms.
     bases = "ACGT"
     out = []
     seen = set()
     x = seed
     while len(out) < n:
         chars = []
-        for _ in range(31):
+        for _ in range(k):
             x = (1103515245 * x + 12345) & 0x7FFFFFFF
             chars.append(bases[(x >> 16) & 3])
         seq = "".join(chars)
-        can = qmod.canonical_kmer(seq)
+        can = qmod.canonical_kmer(seq, expected_k=k)
         if can not in seen:
             seen.add(can)
             out.append(seq)
     return out
+
+
+def make_unique_31mers(n, seed=42):
+    return make_unique_kmers(n, k=31, seed=seed)
 
 
 class QueryPanelUnitTests(unittest.TestCase):
@@ -66,10 +70,14 @@ class QueryPanelUnitTests(unittest.TestCase):
         can = qmod.canonical_kmer(seq)
         self.assertEqual(can, min(seq, rc(seq)))
         self.assertEqual(qmod.canonical_kmer(rc(seq).lower()), can)
+        self.assertEqual(qmod.canonical_kmer("TTTTACGTCAGTACGATCGTA", expected_k=21), "TACGATCGTACTGACGTAAAA")
         self.assertEqual(qmod.infer_sample_name("/tmp/S01.reads.k31.kmc_pre"), "S01")
-        self.assertEqual(qmod.infer_sample_name("/tmp/S02.k31"), "S02")
+        self.assertEqual(qmod.infer_sample_name("/tmp/S02.k21"), "S02")
+        self.assertEqual(qmod.infer_sample_name("/tmp/S03.reads.k41"), "S03")
         with self.assertRaises(ValueError):
-            qmod.canonical_kmer("ACGT")
+            qmod.canonical_kmer("ACGT", expected_k=31)
+        with self.assertRaises(ValueError):
+            qmod.canonical_kmer("ACGTN")
         with self.assertRaises(ValueError):
             qmod.validate_safe_component("../bad", "sample")
 
@@ -119,13 +127,13 @@ class QueryPanelUnitTests(unittest.TestCase):
     "Requires kmc, kmc_tools, and query_mmap executables",
 )
 class QueryPanelIntegrationTests(unittest.TestCase):
-    def _build_kmc_db(self, reads_fa, db_prefix, tmp_dir, ci=1, cs=1000000000):
+    def _build_kmc_db(self, reads_fa, db_prefix, tmp_dir, k=31, ci=1, cs=1000000000):
         kmc_tmp = Path(tmp_dir) / ("kmc_tmp_" + Path(db_prefix).name)
         kmc_tmp.mkdir(parents=True, exist_ok=True)
         subprocess.run(
             [
                 KMC_BIN,
-                "-k31",
+                "-k{}".format(k),
                 "-ci{}".format(ci),
                 "-cs{}".format(cs),
                 "-fm",
@@ -138,6 +146,93 @@ class QueryPanelIntegrationTests(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+
+    def test_dynamic_k_and_sorted_lookup_preserves_fasta_order_and_large_counts(self):
+        for klen, seed in [(21, 201), (41, 401)]:
+            kmers = make_unique_kmers(16, k=klen, seed=seed)
+            # Include counts > 255 (e.g. 300, 512) to verify counter_bytes > 1,
+            # plus zeros (absent buckets) and singletons.
+            true_counts = [0, 1, 15, 300, 512, 0, 7, 256, 255, 2, 0, 18, 42, 3, 0, 99]
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                reads_fa = root / "reads.fa"
+                with reads_fa.open("w") as fh:
+                    rid = 0
+                    for seq, cnt in zip(kmers, true_counts):
+                        for rep in range(cnt):
+                            rid += 1
+                            fh.write(">r{}\n{}\n".format(rid, rc(seq) if rep % 2 else seq))
+                db_prefix = root / "sample.k{}".format(klen)
+                self._build_kmc_db(reads_fa, db_prefix, root, k=klen, ci=1, cs=1000000000)
+
+                panel_fa = root / "panel.k{}.fa".format(klen)
+                expected_ids = []
+                with panel_fa.open("w") as fh:
+                    for idx, seq in enumerate(kmers, start=1):
+                        qid = "mk{}_{:03d}".format(klen, idx)
+                        expected_ids.append(qid)
+                        # Mix lowercase and reverse-complement orientation.
+                        out_seq = seq.lower() if idx % 3 == 0 else (rc(seq) if idx % 2 == 0 else seq)
+                        fh.write(">{}\n{}\n".format(qid, out_seq))
+
+                # Legacy kmc_tools intersect -ocleft + dump -s
+                panel_db = root / "panel.k{}".format(klen)
+                self._build_kmc_db(panel_fa, panel_db, root, k=klen, ci=1, cs=255)
+                inter_db = root / "inter.k{}".format(klen)
+                legacy_tsv = root / "legacy.tsv"
+                subprocess.run(
+                    [
+                        KMC_TOOLS_BIN,
+                        "simple",
+                        str(db_prefix),
+                        str(panel_db),
+                        "intersect",
+                        str(inter_db),
+                        "-ocleft",
+                        "-cs1000000000",
+                    ],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                subprocess.run(
+                    [KMC_TOOLS_BIN, "transform", str(inter_db), "dump", "-s", str(legacy_tsv)],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+
+                # query_panel_kmc_mmap.py --nonzero-only matches legacy byte-for-byte
+                out_nz = root / "mmap_nz.realcount.tsv"
+                raw_out = root / "mmap_raw.tsv"
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT),
+                        "--db",
+                        str(db_prefix),
+                        "--panel",
+                        str(panel_fa),
+                        "--out",
+                        str(out_nz),
+                        "--raw-out",
+                        str(raw_out),
+                        "--nonzero-only",
+                        "--query-mmap",
+                        QUERY_MMAP_BIN,
+                    ],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                self.assertEqual(out_nz.read_text(), legacy_tsv.read_text())
+
+                # Verify raw output preserves exact original FASTA order and counts > 255!
+                with raw_out.open() as rf:
+                    raw_rows = list(csv.DictReader(rf, delimiter="\t"))
+                self.assertEqual([r["kmer_id"] for r in raw_rows], expected_ids)
+                self.assertEqual([int(r["stored_count"]) for r in raw_rows], true_counts)
+                self.assertTrue(all(int(r["counter_bytes"]) == 4 for r in raw_rows))
 
     def test_exact_parity_with_kmc_intersect_and_downstream_nb(self):
         all_kmers = make_unique_31mers(24, seed=101)
