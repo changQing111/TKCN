@@ -356,9 +356,10 @@ python3 src/query_panel_kmc_mmap.py \
   --db-dir sample_kmc --panel target_7B/TaFTB1_7B_12kb.panel.fa \
   --out-dir counts_target --workers 4
 
-# 3) GC-corrected block-level Bayesian copy-number calling (stdlib only)
+# 3) GC-corrected, chromosome-robust, block-level Bayesian copy-number calling (stdlib only)
 python3 src/estimate_copy_lowdepth.py \
   --anchor-counts counts_anchors \
+  --anchor-panel single_copy_anchors/single_copy_anchors.k31.tsv \
   --target-counts counts_target \
   --target-panel target_7B/TaFTB1_7B_12kb.panel.tsv \
   --block-size 500 --fragment-span 300 --bg-error-rate 0.01 \
@@ -367,27 +368,45 @@ python3 src/estimate_copy_lowdepth.py \
   --gc-profile-out TaFT-B1_lowdepth_gc_profile.tsv
 ```
 
-`estimate_copy_lowdepth.py` uses Python's standard library only, fits an Empirical Bayes GC-stratified single-copy depth curve and residual dispersion from the independent anchors, aggregates target k-mers into non-overlapping spatial blocks (avoiding read-overlap likelihood overconfidence), includes an explicit background error floor for `C = 0`, flags suspected `-ci2` databases, and outputs calibrated MAP integer calls (`copy_call`), posterior probabilities (`posterior_prob`), Bayes factors (`log10_bayes_factor`), confidence tiers (`HIGH`/`MEDIUM`/`LOW`), and full discrete posteriors (`--posterior-out`) for optional downstream haplotype/LD imputation.
+`estimate_copy_lowdepth.py` uses Python's standard library only:
+- When `--anchor-panel` is supplied, automatically flags and excludes monosomic/trisomic or large-SV aneuploid chromosomes (`aneuploid_chroms=...`) from the single-copy baseline so chromosomal copy changes do not bias normalization or inflate dispersion.
+- Fits an Empirical Bayes GC-stratified single-copy depth curve and decomposes anchor residual variance into Compound-Poisson Fano inflation `phi_overlap_est` (e.g. short-insert PE R1–R2 overlap or read duplicates) plus multiplicative NB dispersion `alpha_anchor_nb` (`Var(Y) = phi * mu + alpha_nb * mu^2`), preventing low-depth variance over-inflation at higher copy numbers (`C >= 2`).
+- Aggregates target k-mers into non-overlapping spatial blocks (avoiding read-overlap likelihood overconfidence), includes an explicit background error floor for `C = 0`, flags suspected `-ci2` databases, and outputs calibrated MAP integer calls (`copy_call`), posterior probabilities (`posterior_prob`), Bayes factors (`log10_bayes_factor`), confidence tiers (`HIGH`/`MEDIUM`/`LOW`), and full discrete posteriors (`--posterior-out`) for optional downstream haplotype/LD imputation.
 
-### 5. Joint flanking SNP / haplotype LD genotyping (optional for ~0.5x–1x populations)
+### 5. Alignment-free flanking SNP / haplotype LD joint genotyping (optional for ~0.5x–1x populations)
 
-When genotyping a low-depth cohort (~0.5x–1x) alongside a high-depth reference panel with known copy numbers, combine `estimate_copy_lowdepth.py --posterior-out` k-mer log-likelihoods with flanking SNP genotypes/likelihoods (`PL`/`GL`/`GP`/`DS`/`GT` from `.vcf`/`.vcf.gz` or a simple TSV) via a two-sided Li & Stephens haplotype-copying HMM:
+When genotyping a low-depth cohort (~0.5x–1x) alongside a high-depth reference panel with known copy numbers, you can run a **100% alignment-free** flanking-LD joint workflow directly from the already-built `-ci1` sample KMC databases (zero BWA/BAM alignment needed):
 
 ```bash
+# 1) Alignment-free flanking SNP PL calling directly from sample -ci1 KMC DBs via query_mmap
+python3 src/call_flanking_snps_kmc.py \
+  --ref-vcf ref_flanking_Chr7B.vcf.gz \
+  --ref-fasta reference.fa \
+  --chrom Chr7B --target-pos 10147411 --flank-bp 500000 \
+  --exclude-start 10120000 --exclude-end 10180000 \
+  --bowtie-index CS_bowtie_index/CS \
+  --target-db-dir sample_1x_kmc \
+  --snp-panel-out TaFT-B1_flanking_snps_panel \
+  --summary-out TaFT-B1_flanking_snps_1x_summary.tsv \
+  -o TaFT-B1_flanking_combined_1x_pl.vcf
+
+# 2) Two-sided Li & Stephens HMM combining k-mer likelihoods with flanking SNP PLs
 python3 src/joint_ld_cn_genotype.py \
-  --vcf flanking_Chr7B.vcf.gz \
+  --vcf TaFT-B1_flanking_combined_1x_pl.vcf \
   --ref-cn ref_highdepth_TaFT-B1_calls.tsv \
   --min-ref-posterior 0.95 \
   --kmer-posteriors TaFT-B1_lowdepth_posteriors.tsv \
   --chrom Chr7B \
-  --target-pos 10013330 \
+  --target-pos 10147411 \
   --flank-bp 500000 \
-  --exclude-start 10008589 --exclude-end 10045629 \
+  --exclude-start 10120000 --exclude-end 10180000 \
   --mode inbred \
   --out TaFT-B1_joint_ld_calls.tsv \
   --posterior-out TaFT-B1_joint_ld_posteriors.tsv \
   --loo-cv-out TaFT-B1_ref_ld_loocv.tsv
 ```
+
+`call_flanking_snps_kmc.py` selects isolated flanking biallelic SNPs (excluding CNV-interior PSVs and variants with neighbors within `±(k//2 + 1)` bp), verifies strict single-copy allele k-mers via `--bowtie-index` (REF=1 hit, ALT=0 hits) and/or empirical reference KMC databases (`--ref-db-list`/`--ref-db-dir`, optionally paired with `--ref-depths` from `estimate_copy_lowdepth.py` for repeat-rich polyploid genomes), queries target `-ci1` KMC DBs in parallel with `query_mmap`, masks repeat-outlier counts, and writes exact binomial `GT:AD:PL` calls ready for `joint_ld_cn_genotype.py`. Once built, pass `--snp-panel TaFT-B1_flanking_snps_panel.tsv` to genotype future cohorts directly without re-reading the reference VCF/FASTA.
 
 `joint_ld_cn_genotype.py` uses Python's standard library only, automatically excludes paralogous SNPs inside `--exclude-start..--exclude-end`, reads raw low-depth `PL`/`GL` genotype likelihoods (informative even at 1 read per SNP where hard `GT` is `./.`), evaluates reference-panel LD predictability via `--loo-cv-out`, supports both `--mode inbred` (homozygous lines, `O(M*K)`) and `--mode diploid` (`O(M*K^2)`), and applies a recurrent-CNV mutation floor (`--cnv-mut-rate 0.02`) so strong k-mer evidence can override LD and flag putative recurrent CNV mutations (`ld_kmer_discordant`).
 
@@ -411,7 +430,8 @@ python3 src/joint_ld_cn_genotype.py \
 | `src/query_panel_kmc_mmap.py` | Fast `query_mmap` panel lookup against single or batch sample KMC databases (with optional joint-panel membership splitting) |
 | `src/estimate_depth_from_realcount_nb.py` | Estimate marker NB parameters and joint single-copy depth |
 | `src/estimate_copy_from_realcount_depth.sh` | Estimate integer and continuous copy numbers from target counts and single-copy depth |
-| `src/estimate_copy_lowdepth.py` | Low-depth (~1x) GC-corrected, block-level Bayesian copy-number caller with posterior probabilities |
+| `src/estimate_copy_lowdepth.py` | Low-depth (~1x) GC-corrected, chromosome-robust, Compound-Poisson-NB block-level Bayesian copy-number caller |
+| `src/call_flanking_snps_kmc.py` | Alignment-free flanking SNP allele k-mer `PL` caller directly from sample KMC databases via `query_mmap` |
 | `src/joint_ld_cn_genotype.py` | Joint Bayesian copy-number caller combining TKCN k-mer likelihoods with two-sided Li & Stephens flanking SNP/haplotype LD |
 
 ## Notes

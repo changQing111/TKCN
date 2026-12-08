@@ -174,6 +174,127 @@ class LowDepthCopyTests(unittest.TestCase):
         recs = [(make_kmer_with_gc(15, i), 0 if i % 2 == 0 else 2) for i in range(1, 201)]
         model = ld.fit_anchor_model(recs, bin_width=5.0, shrinkage_n0=50.0)
         self.assertTrue(model["ci2_suspect"])
+        # Compound-Poisson decomposition must not run on truncated -ci2 histograms
+        self.assertAlmostEqual(model["phi_overlap_est"], 1.0, places=6)
+
+    def test_compound_poisson_vs_pure_nb_decomposition(self):
+        rng = random.Random(20261208)
+
+        def sample_nb(mu, alpha):
+            if alpha <= 1e-8:
+                return sample_poisson(mu, rng)
+            r = 1.0 / alpha
+            return sample_poisson(rng.gammavariate(r, mu / r), rng)
+
+        # Case A: Short-insert PE R1-R2 overlap (p2=0.25 -> true phi=1.40, true alpha_nb=0.02) at ~0.85x
+        p2_true = 0.25
+        lam_frag = 0.85 / (1.0 + p2_true)
+        recs_cp = []
+        for i in range(1, 15001):
+            n_frags = sample_nb(lam_frag, 0.02)
+            cnt = sum(2 if rng.random() < p2_true else 1 for _ in range(n_frags))
+            recs_cp.append((make_kmer_with_gc(15, i), cnt))
+        m_cp = ld.fit_anchor_model(recs_cp, bin_width=5.0, shrinkage_n0=50.0)
+        self.assertGreater(m_cp["alpha_resid"], 0.35)
+        self.assertGreater(m_cp["phi_overlap_est"], 1.28)
+        self.assertLess(m_cp["phi_overlap_est"], 1.52)
+        self.assertLess(m_cp["alpha_nb"], 0.08)
+
+        # Opt-out reverts to pure NB (phi = 1.0)
+        m_no_cp = ld.fit_anchor_model(
+            recs_cp, bin_width=5.0, shrinkage_n0=50.0, decompose_compound_poisson=False
+        )
+        self.assertAlmostEqual(m_no_cp["phi_overlap_est"], 1.0, places=6)
+        self.assertAlmostEqual(m_no_cp["alpha_nb"], m_no_cp["alpha_resid"], places=6)
+
+        # Case B: Pure NB without R1-R2 overlap (p2=0, true alpha_nb=0.25) at ~2.0x
+        recs_nb = [
+            (make_kmer_with_gc(15, 20000 + i), sample_nb(2.0, 0.25))
+            for i in range(1, 15001)
+        ]
+        m_nb = ld.fit_anchor_model(recs_nb, bin_width=5.0, shrinkage_n0=50.0)
+        self.assertLess(m_nb["phi_overlap_est"], 1.08)
+        self.assertGreater(m_nb["alpha_nb"], 0.18)
+        self.assertLess(m_nb["alpha_nb"], 0.32)
+
+    def test_aneuploid_chrom_exclusion_and_cli(self):
+        rng = random.Random(20261209)
+        chroms = ["Chr{}{}".format(g, sub) for g in range(1, 8) for sub in ("A", "B", "D")]
+        # Make Chr4A & Chr6A monosomic (0.5x) while the other 19 chromosomes are euploid (1.0x)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            anc_tsv = root / "anchors.tsv"
+            anc_cnt = root / "S_aneu.anchor.realcount.tsv"
+            tgt_cnt = root / "S_aneu.target.realcount.tsv"
+            tgt_tsv = root / "target.panel.tsv"
+
+            seen = set()
+            idx = 0
+            with anc_tsv.open("w") as amf, anc_cnt.open("w") as acf:
+                amf.write("kmer_id\tkmer\tchrom\tpos_1based\tgc_percent\tgc_bin\n")
+                for ch in chroms:
+                    depth = 0.50 if ch in ("Chr4A", "Chr6A") else 1.00
+                    for j in range(200):
+                        while True:
+                            idx += 1
+                            k = make_kmer_with_gc(15, idx)
+                            if k not in seen:
+                                seen.add(k)
+                                break
+                        amf.write("a_{}\t{}\t{}\t{}\t48.39\t45-50\n".format(idx, k, ch, (j + 1) * 100000))
+                        acf.write("{}\t{}\n".format(k, sample_poisson(depth, rng)))
+
+            # 20 blocks of 500bp for true CN=2 target
+            with tgt_tsv.open("w") as tmf, tgt_cnt.open("w") as tcf:
+                tmf.write("kmer\tcount\tgc_percent\tmax_homopolymer\tentropy\tanchor_id\tanchor_start\tanchor_end\tstrand\n")
+                for b in range(20):
+                    blk_c = sample_poisson(2.0 * (400.0 / 300.0), rng)
+                    for j in range(40):
+                        idx += 1
+                        k = make_kmer_with_gc(15, idx)
+                        pos1 = b * 500 + j * 10 + 1
+                        tmf.write("{}\t1\t48.39\t3\t1.9\tu\t{}\t{}\t+\n".format(k, pos1, pos1 + 30))
+                        tcf.write("{}\t{}\n".format(k, blk_c))
+
+            # Rename so sample_from_path matches cleanly ("S_aneu")
+            anc_dir = root / "anc"
+            tgt_dir = root / "tgt"
+            anc_dir.mkdir()
+            tgt_dir.mkdir()
+            anc_cnt.rename(anc_dir / "S_aneu.realcount.tsv")
+            tgt_cnt.rename(tgt_dir / "S_aneu.realcount.tsv")
+
+            out_tsv = root / "out.tsv"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--anchor-counts",
+                    str(anc_dir),
+                    "--target-counts",
+                    str(tgt_dir),
+                    "--target-panel",
+                    str(tgt_tsv),
+                    "--anchor-panel",
+                    str(anc_tsv),
+                    "-o",
+                    str(out_tsv),
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            with out_tsv.open() as fh:
+                row = list(csv.DictReader(fh, delimiter="\t"))[0]
+            self.assertEqual(int(row["anchor_kmers"]), 4200)
+            self.assertEqual(int(row["anchor_kmers_used"]), 3800)
+            self.assertIn("aneuploid_chroms=", row["qc_flags"])
+            self.assertIn("Chr4A:", row["qc_flags"])
+            self.assertIn("Chr6A:", row["qc_flags"])
+            # Euploid global depth restored near 1.00 (unfiltered would be ~0.95)
+            self.assertGreater(float(row["global_single_copy_depth"]), 0.97)
+            self.assertLess(float(row["global_single_copy_depth"]), 1.03)
+            self.assertLess(float(row["alpha_anchor_nb"]), 0.05)
 
 
 if __name__ == "__main__":

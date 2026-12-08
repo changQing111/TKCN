@@ -2,12 +2,18 @@
 """GC-corrected, block-level Bayesian copy-number estimation for low-depth (~1x) WGS.
 
 Uses a genome-wide sparse single-copy anchor panel (e.g. from
-`src/build_single_copy_anchors.py`) to estimate a GC-stratified single-copy
-k-mer depth curve and library overdispersion, then aggregates target-panel
-k-mers into non-overlapping spatial blocks (matching paired-end fragment span)
-to compute calibrated discrete posterior probabilities P(C = c | data) over
-c in {0, 1, ..., C_max}, including an explicit non-zero background error floor
-for C = 0. Standard library only (Python 3.6+).
+`src/build_single_copy_anchors.py`) to estimate:
+  1. A chromosome-robust, GC-stratified single-copy k-mer depth curve (when
+     `--anchor-panel` is supplied, monosomic/trisomic or large-SV chromosomes
+     deviating significantly from the cross-chromosome median are automatically
+     flagged and excluded from the baseline).
+  2. Compound-Poisson + Negative-Binomial variance decomposition separating
+     constant Fano inflation `phi` (caused by short-insert PE R1-R2 overlap or
+     PCR/optical read duplicates) from true multiplicative coverage dispersion
+     `alpha_nb` (`Var(Y) = phi * mu + alpha_nb * mu^2`).
+  3. Block-level quasi-NB Bayesian discrete posteriors P(C = c | data) over
+     c in {0, 1, ..., C_max}, including an explicit non-zero background error
+     floor for C = 0. Standard library only (Python 3.6+).
 """
 import argparse
 from collections import defaultdict
@@ -149,9 +155,142 @@ def union_span_length(intervals):
     return total
 
 
-def fit_anchor_model(anchor_records, bin_width, shrinkage_n0):
-    n = len(anchor_records)
-    counts = [c for _, c in anchor_records]
+def load_anchor_panel_chroms(anchor_panel_tsv):
+    """Return dict kmer -> chrom from single_copy_anchors TSV (for aneuploidy QC)."""
+    k2chr = {}
+    with open(anchor_panel_tsv, newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        fields = set(reader.fieldnames or [])
+        chr_col = None
+        for cand in ("chrom", "chr", "chromosome", "ref_chr", "anchor_id"):
+            if cand in fields:
+                chr_col = cand
+                break
+        if "kmer" not in fields or chr_col is None:
+            raise ValueError(
+                "Anchor panel TSV {} must contain 'kmer' and a chromosome column (e.g. 'chrom')".format(
+                    anchor_panel_tsv
+                )
+            )
+        for row in reader:
+            k = row["kmer"].strip().upper()
+            ch = row[chr_col].strip()
+            if k and ch and ch not in ("NA", "."):
+                k2chr[k] = ch
+    if not k2chr:
+        raise ValueError("No kmer->chrom mappings found in {}".format(anchor_panel_tsv))
+    return k2chr
+
+
+def _nb_pmf_upto(lam, alpha, kmax):
+    """Return P(N = n) for n = 0..kmax under NB(mean=lam, dispersion=alpha)."""
+    if lam <= 0.0:
+        return [1.0] + [0.0] * kmax
+    if alpha <= 1e-8:
+        probs = [math.exp(-lam)]
+        for n in range(1, kmax + 1):
+            probs.append(probs[-1] * lam / float(n))
+        return probs
+    r = 1.0 / alpha
+    q = r / (r + lam)
+    one_m_q = lam / (r + lam)
+    probs = [math.exp(r * math.log(q))]
+    for n in range(1, kmax + 1):
+        probs.append(probs[-1] * ((r + n - 1.0) / float(n)) * one_m_q)
+    return probs
+
+
+def _compound_nb_pmf_upto(mu, p2, alpha, kmax, comb_table):
+    """Exact PMF of X = sum_{j=1..N} M_j, M_j in {1,2} (P(M=2)=p2), N~NB(mu/(1+p2), alpha)."""
+    lam = mu / (1.0 + p2)
+    pn = _nb_pmf_upto(lam, alpha, kmax)
+    p1 = 1.0 - p2
+    px = [0.0] * (kmax + 1)
+    for k in range(kmax + 1):
+        s = 0.0
+        n_lo = (k + 1) // 2
+        for n in range(n_lo, k + 1):
+            m2 = k - n
+            m1 = n - m2
+            s += pn[n] * comb_table[n][m2] * (p2 ** m2) * (p1 ** m1)
+        px[k] = max(1e-15, s)
+    tail = max(1e-15, 1.0 - sum(px))
+    return px, tail
+
+
+def _detect_aneuploid_chroms(anchor_records, anchor_chroms, tol, min_z, min_anchors):
+    """Identify chromosomes deviating significantly from cross-chromosome median depth."""
+    if not anchor_chroms:
+        return {}, {}
+    by_chr = defaultdict(list)
+    for kmer, c in anchor_records:
+        ch = anchor_chroms.get(kmer)
+        if ch:
+            by_chr[ch].append(c)
+    eligible = {ch: vals for ch, vals in by_chr.items() if len(vals) >= min_anchors}
+    if len(eligible) < 3:
+        return {}, {}
+    chr_means = {ch: sum(vals) / float(len(vals)) for ch, vals in eligible.items()}
+    ordered = sorted(chr_means.values())
+    mid = len(ordered) // 2
+    med = (
+        ordered[mid]
+        if len(ordered) % 2 == 1
+        else 0.5 * (ordered[mid - 1] + ordered[mid])
+    )
+    if med <= 0.0:
+        return {}, {}
+    bad = {}
+    chr_rel = {}
+    for ch, vals in eligible.items():
+        m = chr_means[ch]
+        rel = m / med
+        chr_rel[ch] = rel
+        var = (
+            sum((x - m) ** 2 for x in vals) / float(len(vals) - 1)
+            if len(vals) > 1
+            else m
+        )
+        se = math.sqrt(max(var, 1e-12) / float(len(vals)))
+        z = abs(m - med) / max(se, 1e-12)
+        if abs(rel - 1.0) > tol and z >= min_z:
+            bad[ch] = rel
+    # Safety guard: never drop >= half of all chromosomes
+    if len(bad) * 2 >= len(eligible):
+        return {}, chr_rel
+    return bad, chr_rel
+
+
+def fit_anchor_model(
+    anchor_records,
+    bin_width,
+    shrinkage_n0,
+    anchor_chroms=None,
+    aneuploid_tol=0.15,
+    aneuploid_min_z=4.0,
+    aneuploid_min_anchors=50,
+    decompose_compound_poisson=True,
+):
+    aneuploid_chroms, chrom_rel_depths = _detect_aneuploid_chroms(
+        anchor_records,
+        anchor_chroms,
+        aneuploid_tol,
+        aneuploid_min_z,
+        aneuploid_min_anchors,
+    )
+    if aneuploid_chroms and anchor_chroms:
+        clean_records = [
+            (k, c) for k, c in anchor_records if anchor_chroms.get(k) not in aneuploid_chroms
+        ]
+        if not clean_records:
+            clean_records = anchor_records
+            aneuploid_chroms = {}
+    else:
+        clean_records = anchor_records
+
+    n_total = len(anchor_records)
+    n = len(clean_records)
+    counts = [c for _, c in clean_records]
     total = sum(counts)
     d_glob = total / float(n)
     if d_glob <= 0:
@@ -168,7 +307,7 @@ def fit_anchor_model(anchor_records, bin_width, shrinkage_n0):
     ci2_suspect = (n_eq1 == 0 and n_ge2 > 0 and n_zero > 0)
 
     by_bin = defaultdict(list)
-    for kmer, c in anchor_records:
+    for kmer, c in clean_records:
         b = gc_bin_index(gc_percent(kmer), bin_width)
         by_bin[b].append(c)
 
@@ -191,23 +330,94 @@ def fit_anchor_model(anchor_records, bin_width, shrinkage_n0):
             }
         )
 
-    # Residual overdispersion alpha = 1/r after removing GC-bin mean
-    excess = 0.0
-    denom = 0.0
-    for kmer, c in anchor_records:
-        mu = bin_depth[gc_bin_index(gc_percent(kmer), bin_width)]
-        excess += (c - mu) ** 2 - mu
-        denom += mu * mu
-    alpha_resid = max(0.0, excess / denom) if denom > 0 else 0.0
+    # GC-residual moments + per-GC-bin integer count histograms
+    kmax = max(6, min(16, int(round(d_glob + 4.0 * math.sqrt(max(d_glob, 0.5))))))
+    bin_hists = {}
+    sum_sq = 0.0
+    sum_mu = 0.0
+    sum_mu2 = 0.0
+    for b, vals in by_bin.items():
+        mu = bin_depth[b]
+        hist = [0] * (kmax + 2)
+        for c in vals:
+            sum_sq += (c - mu) ** 2
+            sum_mu += mu
+            sum_mu2 += mu * mu
+            ci = int(round(c))
+            hist[ci if ci <= kmax else kmax + 1] += 1
+        bin_hists[b] = (mu, hist)
+
+    anchor_fano = sum_sq / sum_mu if sum_mu > 0 else 1.0
+    alpha_resid = max(0.0, (sum_sq - sum_mu) / sum_mu2) if sum_mu2 > 0 else 0.0
+
+    # Profile MLE decomposing residual variance Var(X) = phi * mu + alpha_nb * mu^2
+    # where phi = (1 + 3*p2) / (1 + p2) captures R1-R2 overlap / duplicate multiplicity.
+    p2_est = 0.0
+    phi_est = 1.0
+    alpha_nb = alpha_resid
+    if decompose_compound_poisson and (not ci2_suspect) and anchor_fano > 1.001 and n >= 100:
+        phi_cap = min(1.95, anchor_fano)
+        p2_max = max(0.0, (phi_cap - 1.0) / (3.0 - phi_cap))
+        if p2_max > 1e-4:
+            comb = [[1] * (kmax + 1) for _ in range(kmax + 1)]
+            for i in range(1, kmax + 1):
+                for j in range(1, i):
+                    comb[i][j] = comb[i - 1][j - 1] + comb[i - 1][j]
+
+            def eval_p2(p2_val):
+                phi_v = (1.0 + 3.0 * p2_val) / (1.0 + p2_val)
+                a_v = (
+                    max(0.0, (sum_sq - phi_v * sum_mu) / sum_mu2)
+                    if sum_mu2 > 0
+                    else 0.0
+                )
+                if a_v < 1e-12:
+                    a_v = 0.0
+                ll = 0.0
+                for mu_b, hist_b in bin_hists.values():
+                    px, tail = _compound_nb_pmf_upto(mu_b, p2_val, a_v, kmax, comb)
+                    for k in range(kmax + 1):
+                        if hist_b[k]:
+                            ll += hist_b[k] * math.log(px[k])
+                    if hist_b[kmax + 1]:
+                        ll += hist_b[kmax + 1] * math.log(tail)
+                return ll, phi_v, a_v
+
+            best_ll = -1e300
+            for i in range(25):
+                p2_cand = p2_max * i / 24.0
+                ll_v, phi_v, a_v = eval_p2(p2_cand)
+                if ll_v > best_ll:
+                    best_ll = ll_v
+                    p2_est = p2_cand
+                    phi_est = phi_v
+                    alpha_nb = a_v
+            lo = max(0.0, p2_est - p2_max / 20.0)
+            hi = min(p2_max, p2_est + p2_max / 20.0)
+            for i in range(11):
+                p2_cand = lo + (hi - lo) * i / 10.0
+                ll_v, phi_v, a_v = eval_p2(p2_cand)
+                if ll_v > best_ll:
+                    best_ll = ll_v
+                    p2_est = p2_cand
+                    phi_est = phi_v
+                    alpha_nb = a_v
 
     return {
-        "anchor_count": n,
+        "anchor_count": n_total,
+        "anchor_kmers_used": n,
         "global_depth": d_glob,
         "global_var": var_glob,
         "anchor_rse": anchor_rse,
         "anchor_zero_frac": n_zero / float(n),
         "ci2_suspect": ci2_suspect,
+        "anchor_fano": anchor_fano,
         "alpha_resid": alpha_resid,
+        "p2_overlap_est": p2_est,
+        "phi_overlap_est": phi_est,
+        "alpha_nb": alpha_nb,
+        "aneuploid_chroms": aneuploid_chroms,
+        "chrom_rel_depths": chrom_rel_depths,
         "bin_depth": bin_depth,
         "bin_stats": bin_stats,
     }
@@ -274,24 +484,29 @@ def build_target_blocks(target_records, panel_coords, anchor_model, args):
     return kmer_exp, blocks, unmatched
 
 
-def block_loglik(y, mu, alpha):
+def block_loglik(y, mu, alpha, phi=1.0):
+    """Quasi-NB log-likelihood with Var(Y) = phi * mu + alpha * mu^2 (exact NB when phi=1)."""
     if mu <= 0:
         return -1e300 if y > 0 else 0.0
+    scale = max(1.0, float(phi))
+    ys = y / scale
+    mus = mu / scale
     if alpha <= 1e-9:
-        return y * math.log(mu) - mu - math.lgamma(y + 1.0)
+        return ys * math.log(mus) - mus - math.lgamma(ys + 1.0)
     r = 1.0 / alpha
     return (
-        math.lgamma(y + r)
+        math.lgamma(ys + r)
         - math.lgamma(r)
-        - math.lgamma(y + 1.0)
-        + r * math.log(r / (r + mu))
-        + y * math.log(mu / (r + mu))
+        - math.lgamma(ys + 1.0)
+        + r * math.log(r / (r + mus))
+        + ys * math.log(mus / (r + mus))
     )
 
 
-def estimate_block_dispersion(blocks, copy_est, bg_error_rate):
+def estimate_block_dispersion(blocks, copy_est, bg_error_rate, phi=1.0):
     if len(blocks) < 5 or copy_est <= 0.25:
         return 0.0, 1.0
+    scale = max(1.0, float(phi))
     excess = 0.0
     denom = 0.0
     chi2 = 0.0
@@ -300,20 +515,30 @@ def estimate_block_dispersion(blocks, copy_est, bg_error_rate):
         if mu <= 0:
             continue
         diff = b["eff_obs"] - mu
-        excess += diff * diff - mu
+        base_var = scale * mu
+        excess += diff * diff - base_var
         denom += mu * mu
-        chi2 += (diff * diff) / mu
+        chi2 += (diff * diff) / base_var
     alpha_blk = max(0.0, excess / denom) if denom > 0 else 0.0
     disp_ratio = chi2 / float(len(blocks) - 1)
     return alpha_blk, disp_ratio
 
 
-def call_sample_copy(sample, anchor_path, target_path, panel_coords, args):
+def call_sample_copy(
+    sample, anchor_path, target_path, panel_coords, args, anchor_chroms=None
+):
     anchor_records = read_realcount_tsv(anchor_path)
     target_records = read_realcount_tsv(target_path)
 
     anchor_model = fit_anchor_model(
-        anchor_records, args.gc_bin_width, args.gc_shrinkage
+        anchor_records,
+        args.gc_bin_width,
+        args.gc_shrinkage,
+        anchor_chroms=anchor_chroms,
+        aneuploid_tol=args.aneuploid_chrom_tol,
+        aneuploid_min_z=args.aneuploid_min_z,
+        aneuploid_min_anchors=args.aneuploid_min_anchors,
+        decompose_compound_poisson=(not args.no_compound_poisson),
     )
     kmer_exp, blocks, unmatched = build_target_blocks(
         target_records, panel_coords, anchor_model, args
@@ -335,22 +560,22 @@ def call_sample_copy(sample, anchor_path, target_path, panel_coords, args):
     eff_lam1_total = sum(b["eff_lam1"] for b in blocks)
     eff_obs_total = sum(b["eff_obs"] for b in blocks)
 
+    phi_used = 1.0 if args.dispersion is not None else anchor_model["phi_overlap_est"]
     alpha_blk, blk_chi2_ratio = estimate_block_dispersion(
-        blocks, copy_gc, args.bg_error_rate
+        blocks, copy_gc, args.bg_error_rate, phi=phi_used
     )
     if args.dispersion is not None:
         alpha_used = args.dispersion
     else:
-        # Combine independent anchor residual overdispersion, anchor baseline
-        # RSE^2 uncertainty, and shrunk between-block excess dispersion when
-        # significant (protects against overconfident posteriors if fragment
-        # correlation or locus-specific variants inflate block variance).
+        # Combine decomposed multiplicative anchor NB dispersion (alpha_nb),
+        # anchor baseline RSE^2 uncertainty, and shrunk between-block excess
+        # dispersion when significant.
         shrunk_blk = (
             alpha_blk * (len(blocks) / float(len(blocks) + 20.0))
             if blk_chi2_ratio > 1.3
             else 0.0
         )
-        alpha_used = max(anchor_model["alpha_resid"], shrunk_blk) + (
+        alpha_used = max(anchor_model["alpha_nb"], shrunk_blk) + (
             anchor_model["anchor_rse"] ** 2
         )
 
@@ -362,7 +587,7 @@ def call_sample_copy(sample, anchor_path, target_path, panel_coords, args):
         rate_mult = args.bg_error_rate if c == 0 else (float(c) + args.bg_error_rate)
         for b in blocks:
             mu = rate_mult * b["eff_lam1"]
-            ll += block_loglik(b["eff_obs"], mu, alpha_used)
+            ll += block_loglik(b["eff_obs"], mu, alpha_used, phi=phi_used)
         logliks.append(ll)
 
     max_ll = max(logliks)
@@ -387,17 +612,24 @@ def call_sample_copy(sample, anchor_path, target_path, panel_coords, args):
     flags = []
     if anchor_model["ci2_suspect"]:
         flags.append("ci2_suspect")
+    if anchor_model["aneuploid_chroms"]:
+        aneu_str = ",".join(
+            "{}:{:.2f}".format(ch, rel)
+            for ch, rel in sorted(anchor_model["aneuploid_chroms"].items())
+        )
+        flags.append("aneuploid_chroms={}".format(aneu_str))
     if anchor_model["anchor_rse"] > 0.05:
         flags.append("noisy_anchor_baseline")
     if eff_lam1_total < 10.0:
         flags.append("low_eff_fragments")
     if unmatched > 0:
         flags.append("unmatched_target_kmers={}".format(unmatched))
-    flag_str = ",".join(flags) if flags else "ok"
+    flag_str = ";".join(flags) if flags else "ok"
 
     summary_row = {
         "sample": sample,
         "anchor_kmers": anchor_model["anchor_count"],
+        "anchor_kmers_used": anchor_model["anchor_kmers_used"],
         "global_single_copy_depth": "{:.6g}".format(anchor_model["global_depth"]),
         "anchor_rse": "{:.5g}".format(anchor_model["anchor_rse"]),
         "gc_matched_single_copy_depth": "{:.6g}".format(gc_matched_depth),
@@ -407,7 +639,10 @@ def call_sample_copy(sample, anchor_path, target_path, panel_coords, args):
         "target_mean_count": "{:.6g}".format(target_mean),
         "eff_fragments_per_copy": "{:.5g}".format(eff_lam1_total),
         "eff_fragments_obs": "{:.5g}".format(eff_obs_total),
+        "anchor_fano": "{:.5g}".format(anchor_model["anchor_fano"]),
+        "phi_overlap_est": "{:.5g}".format(phi_used),
         "alpha_anchor_resid": "{:.5g}".format(anchor_model["alpha_resid"]),
+        "alpha_anchor_nb": "{:.5g}".format(anchor_model["alpha_nb"]),
         "alpha_used": "{:.5g}".format(alpha_used),
         "copy_estimate_raw": "{:.6g}".format(copy_raw),
         "copy_estimate_gc": "{:.6g}".format(copy_gc),
@@ -498,10 +733,41 @@ def parse_args(argv=None):
         help="Minimum upper integer copy candidate evaluated (default: 10).",
     )
     p.add_argument(
+        "--anchor-panel",
+        help=(
+            "Optional single-copy anchor metadata TSV (with kmer, chrom columns, e.g. from "
+            "build_single_copy_anchors.py). Enables automatic detection and exclusion of "
+            "aneuploid / large-SV chromosomes from the single-copy baseline."
+        ),
+    )
+    p.add_argument(
+        "--aneuploid-chrom-tol",
+        type=float,
+        default=0.15,
+        help="Relative chromosome depth deviation from cross-chromosome median to flag as aneuploid (default: 0.15).",
+    )
+    p.add_argument(
+        "--aneuploid-min-z",
+        type=float,
+        default=4.0,
+        help="Minimum |Z| significance for flagging an aneuploid chromosome (default: 4.0).",
+    )
+    p.add_argument(
+        "--aneuploid-min-anchors",
+        type=int,
+        default=50,
+        help="Minimum anchors per chromosome to evaluate for aneuploidy (default: 50).",
+    )
+    p.add_argument(
+        "--no-compound-poisson",
+        action="store_true",
+        help="Disable Compound-Poisson R1-R2 overlap decomposition (revert to pure NB phi=1).",
+    )
+    p.add_argument(
         "--dispersion",
         type=float,
         default=None,
-        help="Fixed NB dispersion alpha=1/r (default: auto-estimated from anchors and blocks).",
+        help="Fixed NB dispersion alpha=1/r (disables auto phi/alpha estimation).",
     )
     p.add_argument("--high-posterior", type=float, default=0.95)
     p.add_argument("--medium-posterior", type=float, default=0.80)
@@ -543,6 +809,9 @@ def main(argv=None):
     panel_coords = (
         load_target_panel_coords(args.target_panel) if args.target_panel else None
     )
+    anchor_chroms = (
+        load_anchor_panel_chroms(args.anchor_panel) if args.anchor_panel else None
+    )
 
     shared_samples = sorted(set(anchors_by_sample) & set(targets_by_sample))
     if not shared_samples:
@@ -561,6 +830,7 @@ def main(argv=None):
             targets_by_sample[sample],
             panel_coords,
             args,
+            anchor_chroms=anchor_chroms,
         )
         summary_rows.append(srow)
         all_post_rows.extend(prows)
@@ -569,6 +839,7 @@ def main(argv=None):
     summary_fields = [
         "sample",
         "anchor_kmers",
+        "anchor_kmers_used",
         "global_single_copy_depth",
         "anchor_rse",
         "gc_matched_single_copy_depth",
@@ -578,7 +849,10 @@ def main(argv=None):
         "target_mean_count",
         "eff_fragments_per_copy",
         "eff_fragments_obs",
+        "anchor_fano",
+        "phi_overlap_est",
         "alpha_anchor_resid",
+        "alpha_anchor_nb",
         "alpha_used",
         "copy_estimate_raw",
         "copy_estimate_gc",
