@@ -336,6 +336,61 @@ For example, `--copy-half-window 0.1` labels values near `2.40-2.60` as `ambiguo
 
 For NB input formats, output columns, and model details, consult `src/estimate_depth_from_realcount_nb.py` and `src/estimate_copy_from_realcount_depth.sh --help`; these are self-contained implementations in this repository.
 
+### 4. Low-depth (~1x) GC-corrected block-level Bayesian calling
+
+For low-depth sequencing (~0.5x–3x), expand the target panel to the full conserved repeat unit (using `--min-spacing 0`), build sample KMC databases with `-ci1` (keeping zero counts during `query_panel_kmc_mmap.py`), and replace small single-copy gene baselines with a genome-wide, spatially spaced (`>= 100 kb`), GC-balanced single-copy anchor panel:
+
+```bash
+# 1) Build pan-genome-verified single-copy anchors (once per reference panel)
+python3 src/build_single_copy_anchors.py \
+  --references references.tsv \
+  --primary-genome CS \
+  --out-dir single_copy_anchors \
+  -k 31 --step 30000 --min-spacing 100000 --max-anchors 50000 -t 16
+
+# 2) Query anchors and target panel against sample -ci1 KMC databases via query_mmap
+python3 src/query_panel_kmc_mmap.py \
+  --db-dir sample_kmc --panel single_copy_anchors/single_copy_anchors.k31.fa \
+  --out-dir counts_anchors --workers 4
+python3 src/query_panel_kmc_mmap.py \
+  --db-dir sample_kmc --panel target_7B/TaFTB1_7B_12kb.panel.fa \
+  --out-dir counts_target --workers 4
+
+# 3) GC-corrected block-level Bayesian copy-number calling (stdlib only)
+python3 src/estimate_copy_lowdepth.py \
+  --anchor-counts counts_anchors \
+  --target-counts counts_target \
+  --target-panel target_7B/TaFTB1_7B_12kb.panel.tsv \
+  --block-size 500 --fragment-span 300 --bg-error-rate 0.01 \
+  --out TaFT-B1_lowdepth_calls.tsv \
+  --posterior-out TaFT-B1_lowdepth_posteriors.tsv \
+  --gc-profile-out TaFT-B1_lowdepth_gc_profile.tsv
+```
+
+`estimate_copy_lowdepth.py` uses Python's standard library only, fits an Empirical Bayes GC-stratified single-copy depth curve and residual dispersion from the independent anchors, aggregates target k-mers into non-overlapping spatial blocks (avoiding read-overlap likelihood overconfidence), includes an explicit background error floor for `C = 0`, flags suspected `-ci2` databases, and outputs calibrated MAP integer calls (`copy_call`), posterior probabilities (`posterior_prob`), Bayes factors (`log10_bayes_factor`), confidence tiers (`HIGH`/`MEDIUM`/`LOW`), and full discrete posteriors (`--posterior-out`) for optional downstream haplotype/LD imputation.
+
+### 5. Joint flanking SNP / haplotype LD genotyping (optional for ~0.5x–1x populations)
+
+When genotyping a low-depth cohort (~0.5x–1x) alongside a high-depth reference panel with known copy numbers, combine `estimate_copy_lowdepth.py --posterior-out` k-mer log-likelihoods with flanking SNP genotypes/likelihoods (`PL`/`GL`/`GP`/`DS`/`GT` from `.vcf`/`.vcf.gz` or a simple TSV) via a two-sided Li & Stephens haplotype-copying HMM:
+
+```bash
+python3 src/joint_ld_cn_genotype.py \
+  --vcf flanking_Chr7B.vcf.gz \
+  --ref-cn ref_highdepth_TaFT-B1_calls.tsv \
+  --min-ref-posterior 0.95 \
+  --kmer-posteriors TaFT-B1_lowdepth_posteriors.tsv \
+  --chrom Chr7B \
+  --target-pos 10013330 \
+  --flank-bp 500000 \
+  --exclude-start 10008589 --exclude-end 10045629 \
+  --mode inbred \
+  --out TaFT-B1_joint_ld_calls.tsv \
+  --posterior-out TaFT-B1_joint_ld_posteriors.tsv \
+  --loo-cv-out TaFT-B1_ref_ld_loocv.tsv
+```
+
+`joint_ld_cn_genotype.py` uses Python's standard library only, automatically excludes paralogous SNPs inside `--exclude-start..--exclude-end`, reads raw low-depth `PL`/`GL` genotype likelihoods (informative even at 1 read per SNP where hard `GT` is `./.`), evaluates reference-panel LD predictability via `--loo-cv-out`, supports both `--mode inbred` (homozygous lines, `O(M*K)`) and `--mode diploid` (`O(M*K^2)`), and applies a recurrent-CNV mutation floor (`--cnv-mut-rate 0.02`) so strong k-mer evidence can override LD and flag putative recurrent CNV mutations (`ld_kmer_discordant`).
+
 ## Script index
 
 | Script | Function |
@@ -345,16 +400,19 @@ For NB input formats, output columns, and model details, consult `src/estimate_d
 | `src/mask_fasta_regions.sh` | Legacy: Mask candidate regions with `N` |
 | `src/batch_kmc_union.sh` | Legacy: Take the union of KMC databases in an input directory |
 | `src/batch_kmc_inter.sh` | Legacy: Take the intersection of per-copy KMC databases |
-| `src/shared_kmers_memory.py` | Intersect canonical k-mer sets directly from individual copy FASTAs in memory |
+| `src/shared_kmers_memory.py` | Intersect canonical k-mer sets directly from individual copy FASTAs in memory (strictly once per copy by default) |
 | `src/build_copy_background.sh` | Legacy: Build the non-target-copy background and complete background |
 | `src/kmc_subtract_dump.sh` | Legacy: Calculate a KMC set difference and export a TSV |
 | `src/kmc_inter_dump.sh` | Legacy: Calculate a KMC database intersection and export a TSV |
 | `src/bowtie_shared_specific.py` | Bowtie1 shared-specific panel construction |
+| `src/build_single_copy_anchors.py` | Build pan-genome-verified, spatially spaced, GC-balanced single-copy anchor panels |
 | `src/filter_target_specific_kmers.py` | Filter k-mers and write panel TSV/FASTA files |
 | `src/query_mmap/build.sh` | Patch official KMC 3.2.4 API for read-only `mmap` suffix access and compile `query_mmap` |
 | `src/query_panel_kmc_mmap.py` | Fast `query_mmap` panel lookup against single or batch sample KMC databases (with optional joint-panel membership splitting) |
 | `src/estimate_depth_from_realcount_nb.py` | Estimate marker NB parameters and joint single-copy depth |
 | `src/estimate_copy_from_realcount_depth.sh` | Estimate integer and continuous copy numbers from target counts and single-copy depth |
+| `src/estimate_copy_lowdepth.py` | Low-depth (~1x) GC-corrected, block-level Bayesian copy-number caller with posterior probabilities |
+| `src/joint_ld_cn_genotype.py` | Joint Bayesian copy-number caller combining TKCN k-mer likelihoods with two-sided Li & Stephens flanking SNP/haplotype LD |
 
 ## Notes
 
