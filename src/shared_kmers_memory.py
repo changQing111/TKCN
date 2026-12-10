@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Intersect canonical k-mer sets across individual copy FASTAs, without KMC.
 
-By default, retains only canonical k-mers that occur strictly once within each
-copy FASTA (excluding within-copy tandem or inverted repeats). Pass
---allow-within-copy-duplicates to restore legacy presence-only intersection.
+Retains only canonical k-mers that occur strictly once within each copy FASTA
+(excluding within-copy tandem or inverted repeats).
 """
 import argparse
 import csv
@@ -65,7 +64,6 @@ def run(args):
     out = Path(args.out_dir)
     if out.exists():
         raise ValueError('Output directory already exists')
-    strict_unique = not args.allow_within_copy_duplicates
     shared, presence_shared, stats, provenance = None, None, [], []
     # All inputs are validated even if the running intersection becomes empty.
     for path in paths:
@@ -75,8 +73,7 @@ def run(args):
         unique_set, repeated_set, skipped = kmers(seq, args.k)
         single_set = unique_set - repeated_set
         presence_shared = unique_set if presence_shared is None else presence_shared.intersection(unique_set)
-        current = single_set if strict_unique else unique_set
-        shared = current if shared is None else shared.intersection(current)
+        shared = single_set if shared is None else shared.intersection(single_set)
         stats.append((
             path.name,
             len(seq),
@@ -106,19 +103,15 @@ def run(args):
             'running_intersection',
         ])
         w.writerows(stats)
-    policy = (
-        'strictly once per copy (within-copy duplicates excluded); count column set to 1'
-        if strict_unique
-        else 'presence only (within-copy duplicates allowed); count column set to 1'
-    )
+    policy = 'strictly once per copy (within-copy duplicates excluded); count column set to 1'
     report = dict(
         target_id=args.target_id,
         k=args.k,
         copy_count=len(paths),
-        within_copy_uniqueness_filter=strict_unique,
+        within_copy_uniqueness_filter=True,
         shared_kmers=len(shared),
         presence_shared_kmers=len(presence_shared),
-        within_copy_duplicates_excluded=(len(presence_shared) - len(shared)) if strict_unique else 0,
+        within_copy_duplicates_excluded=len(presence_shared) - len(shared),
         input_bytes=sum(p.stat().st_size for p in paths),
         compute_seconds=compute_seconds,
         inputs=provenance,
@@ -137,9 +130,4 @@ if __name__ == '__main__':
     p.add_argument('--out-dir', required=True)
     p.add_argument('--target-id', required=True)
     p.add_argument('-k', type=int, default=31)
-    p.add_argument(
-        '--allow-within-copy-duplicates',
-        action='store_true',
-        help='Retain k-mers occurring >=2 times within a copy (legacy presence-only mode)',
-    )
     run(p.parse_args())

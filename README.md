@@ -13,7 +13,7 @@ S(target,j) = shared k-mers with target hits and no off-target hits in reference
 target_specific = intersection of S(target,j) across all reference genomes
 ```
 
-`shared_kmers_memory.py` enumerates each copy's canonical k-mers (the lexicographically smaller of a sequence and its reverse complement), filters out k-mers occurring `>= 2` times within any copy (excluding within-copy tandem or inverted repeats by default; use `--allow-within-copy-duplicates` for legacy presence-only mode), and intersects the sets in memory. It skips windows containing non-ACGT bases. No per-copy KMC databases are needed.
+`shared_kmers_memory.py` enumerates each copy's canonical k-mers (the lexicographically smaller of a sequence and its reverse complement), filters out k-mers occurring `>= 2` times within any copy (excluding within-copy tandem or inverted repeats), and intersects the sets in memory. It skips windows containing non-ACGT bases. No per-copy KMC databases are needed.
 
 `bowtie_shared_specific.py` combines the shared k-mers from all targets into one FASTA with target identifiers, then maps it once to each complete, unmasked reference using Bowtie1 `-f -S -v 0 -a`. Both strands and all exact hits are considered. In each reference, a retained k-mer must have at least one target hit and no off-target hits; every full alignment interval must fit within one region belonging to that target. Only k-mers passing in every reference form the shared-specific panel. This replaces genome masking, background k-mer unions, and genome set subtraction; reusable Bowtie1 indexes provide the reference search step.
 
@@ -26,7 +26,7 @@ The following software is required:
 | `miniprot` | Search for candidate gene copies using protein sequences |
 | `samtools` | Extract FASTA sequences by genomic region |
 | `Bowtie1` (`bowtie`, `bowtie-build`) | Exact all-hit mapping and reference indexing |
-| `KMC3` (`kmc`) | Build canonical k-mer databases from resequencing reads (`kmc_tools` is only needed for legacy intersection/subtraction scripts) |
+| `KMC3` (`kmc`) | Build canonical k-mer databases from resequencing reads |
 | `query_mmap` (`src/query_mmap/build.sh`, C++14 `g++`) | Fast read-only `mmap` lookup of panel k-mers (any canonical `k` matching the KMC DB, sorted by physical `.kmc_suf` offset) directly against sample KMC databases without building panel KMC databases or scanning whole `.kmc_suf` files |
 | `bash`, GNU `awk`, `python3`, `SciPy` | Run helper scripts, panel filtering, `query_mmap` wrapper, and NB models; shared-kmer, Bowtie1, and `query_panel_kmc_mmap.py` scripts use the Python standard library only |
 
@@ -38,7 +38,6 @@ export SAMTOOLS_BIN=/path/to/samtools
 export BOWTIE_BIN=/home/changq/my_data/bio_soft/bowtie-1.3.1-linux-x86_64/bowtie
 export BOWTIE_BUILD_BIN=/home/changq/my_data/bio_soft/bowtie-1.3.1-linux-x86_64/bowtie-build
 export QUERY_MMAP_BIN=/path/to/query_mmap
-export KMC_TOOLS_BIN=/path/to/kmc_tools
 ```
 
 ## Input files
@@ -151,7 +150,7 @@ target_7B/shared/per_copy.tsv             Per-copy sizes, within-copy repeats, s
 target_7B/shared/report.json              Input paths/hashes, k, copy count, within-copy repeat stats, timing and peak RSS
 ```
 
-By default, only canonical k-mers occurring strictly once in every copy FASTA are kept (excluding variable within-copy micro-tandem or inverted repeats); pass `--allow-within-copy-duplicates` if legacy presence-only intersection is desired. The TSV count is always `1` (not resequencing depth). Empty intersections produce empty TSV/FASTA files; inspect the reports before proceeding. The TSV is directly compatible with the Bowtie1 script's two-column input format, so no KMC database or dump conversion is required.
+Only canonical k-mers occurring strictly once in every copy FASTA are kept (excluding variable within-copy micro-tandem or inverted repeats). The TSV count is always `1` (not resequencing depth). Empty intersections produce empty TSV/FASTA files; inspect the reports before proceeding. The TSV is directly compatible with the Bowtie1 script's two-column input format, so no KMC database or dump conversion is required.
 
 ### Batch shared-specific filtering with Bowtie1
 
@@ -191,7 +190,7 @@ python3 src/bowtie_shared_specific.py \
   --out-dir bowtie_specific -t 16
 ```
 
-Outputs are `bowtie_specific/<target>.shared-specific.tsv` (headerless `kmer count`, preserving input counts) and FASTA, ready for QC below. `classification.tsv` reports `target_only`, `non_target_only`, `mixed`, and `unmapped` status plus retention per reference. `<genome>.hits.tsv` records every alignment with 0-based half-open coordinates and strand. `summary.tsv` reports counts; `SUCCESS` marks completion across all references. Failed output directories are not final results. Use a new output directory for every run. SAM files are removed after successful parsing unless `--keep-sam` is set. Unmapped queries are excluded; multiple target-only hits are allowed. Masking/background/subtraction scripts remain for legacy use only.
+Outputs are `bowtie_specific/<target>.shared-specific.tsv` (headerless `kmer count`, preserving input counts) and FASTA, ready for QC below. `classification.tsv` reports `target_only`, `non_target_only`, `mixed`, and `unmapped` status plus retention per reference. `<genome>.hits.tsv` records every alignment with 0-based half-open coordinates and strand. `summary.tsv` reports counts; `SUCCESS` marks completion across all references. Failed output directories are not final results. Use a new output directory for every run. SAM files are removed after successful parsing unless `--keep-sam` is set. Unmapped queries are excluded; multiple target-only hits are allowed.
 
 ### Panel quality filtering
 
@@ -270,9 +269,9 @@ python3 src/query_panel_kmc_mmap.py \
   --workers 4
 ```
 
-`query_mmap` uses the official KMC 3.2.4 C++ API lookup with read-only `mmap` (`MADV_RANDOM`) on `.kmc_suf`. It automatically adapts to the database's `kmer_length` (any canonical occurrence KMC database, not restricted to `k=31`), skips empty prefix buckets in RAM, and sorts lookups by physical `.kmc_suf` offset for monotonic forward I/O while emitting rows in the original FASTA order. Building `TaFTB1_7B.panel.k31` and intersecting into `sample.target.k31` via `kmc_tools simple intersect` is no longer needed (`src/kmc_inter_dump.sh` and `src/kmc_inter_dump.slurm` remain for legacy KMC-to-KMC intersection only).
+`query_mmap` uses the official KMC 3.2.4 C++ API lookup with read-only `mmap` (`MADV_RANDOM`) on `.kmc_suf`. It automatically adapts to the database's `kmer_length` (any canonical occurrence KMC database, not restricted to `k=31`), skips empty prefix buckets in RAM, and sorts lookups by physical `.kmc_suf` offset for monotonic forward I/O while emitting rows in the original FASTA order. Building intermediate panel/intersection KMC databases is no longer needed.
 
-By default, `query_panel_kmc_mmap.py` outputs all panel k-mers (including absent k-mers with count `0`) sorted by canonical k-mer, and emits warnings if the sample database has `stored_min_count > 1` (where `0` means `< stored_min_count`, not necessarily zero reads) or counter saturation. Pass `--nonzero-only` if you need exact legacy `kmc_tools simple intersect -ocleft` + `dump -s` behavior (omitting count-0 k-mers), or `--raw-out` / `--save-raw` to retain the 5-column `query_mmap` output (`kmer_id`, `sequence`, `stored_count`, `stored_min_count`, `counter_bytes`). Use matching canonical `k` (e.g. `k=31`) and sufficient counter capacity (`-cs1000000000`) when building sample KMC databases; earlier filtering or count saturation cannot be recovered.
+By default, `query_panel_kmc_mmap.py` outputs all panel k-mers (including absent k-mers with count `0`) sorted by canonical k-mer, and emits warnings if the sample database has `stored_min_count > 1` (where `0` means `< stored_min_count`, not necessarily zero reads) or counter saturation. Pass `--nonzero-only` to omit count-0 k-mers, or `--raw-out` / `--save-raw` to retain the 5-column `query_mmap` output (`kmer_id`, `sequence`, `stored_count`, `stored_min_count`, `counter_bytes`). Use matching canonical `k` (e.g. `k=31`) and sufficient counter capacity (`-cs1000000000`) when building sample KMC databases; earlier filtering or count saturation cannot be recovered.
 
 If the project already has a read-counting workflow, you can use its generated `*.realcount.tsv` files directly instead of counting again.
 
@@ -419,13 +418,7 @@ python3 src/joint_ld_cn_genotype.py \
 | --- | --- |
 | `src/run_miniport.sh` | Build a miniprot index and generate a GFF for one accession |
 | `src/extract_sequences_by_region.sh` | Extract a combined FASTA and split copy FASTA files by region |
-| `src/mask_fasta_regions.sh` | Legacy: Mask candidate regions with `N` |
-| `src/batch_kmc_union.sh` | Legacy: Take the union of KMC databases in an input directory |
-| `src/batch_kmc_inter.sh` | Legacy: Take the intersection of per-copy KMC databases |
-| `src/shared_kmers_memory.py` | Intersect canonical k-mer sets directly from individual copy FASTAs in memory (strictly once per copy by default) |
-| `src/build_copy_background.sh` | Legacy: Build the non-target-copy background and complete background |
-| `src/kmc_subtract_dump.sh` | Legacy: Calculate a KMC set difference and export a TSV |
-| `src/kmc_inter_dump.sh` | Legacy: Calculate a KMC database intersection and export a TSV |
+| `src/shared_kmers_memory.py` | Intersect canonical k-mer sets directly from individual copy FASTAs in memory (retaining only k-mers occurring strictly once per copy) |
 | `src/bowtie_shared_specific.py` | Bowtie1 shared-specific panel construction |
 | `src/build_single_copy_anchors.py` | Build pan-genome-verified, spatially spaced, GC-balanced single-copy anchor panels |
 | `src/filter_target_specific_kmers.py` | Filter k-mers and write panel TSV/FASTA files |

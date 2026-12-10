@@ -15,7 +15,7 @@ S(target,j) = 在参考 j 中至少命中一个目标区域，且无任何非目
 target_specific = 所有参考基因组 S(target,j) 的交集
 ```
 
-`shared_kmers_memory.py` 直接从每个 copy FASTA 枚举 canonical k-mer（序列及其反向互补序列中字典序较小者），默认过滤掉在任一 copy 内出现 `≥ 2` 次的 k-mer（排除拷贝内部的微串联重复或反向重复；如需旧版仅按存在性去重模式可加 `--allow-within-copy-duplicates`），随后逐个在内存中取交集；包含非 ACGT 碱基的窗口会被跳过，无需为每个 copy 构建 KMC 数据库。
+`shared_kmers_memory.py` 直接从每个 copy FASTA 枚举 canonical k-mer（序列及其反向互补序列中字典序较小者），过滤掉在任一 copy 内出现 `≥ 2` 次的 k-mer（排除拷贝内部的微串联重复或反向重复），随后逐个在内存中取交集；包含非 ACGT 碱基的窗口会被跳过，无需为每个 copy 构建 KMC 数据库。
 
 `bowtie_shared_specific.py` 将多个目标的 shared k-mer 自动合并成带目标标识的联合 FASTA，对每个未屏蔽的完整参考基因组各执行一次 Bowtie1 `-f -S -v 0 -a` 比对，检查正反链的全部精确命中。在每个参考中，保留的 k-mer 必须至少命中一个目标区域，且没有任何非目标区域命中；每次命中的完整区间必须落在同一目标的某一个区域内。最后对各参考的保留集合取交集，得到 shared-specific panel。该步骤替代原来的基因组屏蔽、背景 k-mer 并集及基因组差集运算，参考基因组的 Bowtie1 索引可重复使用。
 
@@ -28,7 +28,7 @@ target_specific = 所有参考基因组 S(target,j) 的交集
 | `miniprot` | 使用蛋白质序列搜索候选基因拷贝 |
 | `samtools` | 按基因组区域提取 FASTA 序列 |
 | `Bowtie1` (`bowtie`, `bowtie-build`) | 全命中精确比对和参考索引 |
-| `KMC3`（`kmc`） | 为重测序 reads 构建 canonical k-mer 数据库（panel 查询已替换为 `query_mmap`；`kmc_tools` 仅用于旧版交集/差集脚本） |
+| `KMC3`（`kmc`） | 为重测序 reads 构建 canonical k-mer 数据库（panel 查询已由 `query_mmap` 完成） |
 | `query_mmap`（`src/query_mmap/build.sh`、C++14 `g++`） | 基于只读 `mmap` 直接在样本 KMC 数据库中快速查询 panel k-mer（自动适配数据库 `k` 值并按 `.kmc_suf` 物理位置排序查询），无需构建 panel KMC 库或全盘扫描 `.kmc_suf` |
 | `bash`、GNU `awk`、`python3`、`SciPy` | 运行辅助脚本、NB 模型、panel 过滤和 `query_mmap` 封装；内存交集、Bowtie1 与 `query_panel_kmc_mmap.py` 仅使用 Python 标准库 |
 
@@ -40,7 +40,6 @@ export SAMTOOLS_BIN=/path/to/samtools
 export BOWTIE_BIN=/home/changq/my_data/bio_soft/bowtie-1.3.1-linux-x86_64/bowtie
 export BOWTIE_BUILD_BIN=/home/changq/my_data/bio_soft/bowtie-1.3.1-linux-x86_64/bowtie-build
 export QUERY_MMAP_BIN=/path/to/query_mmap
-export KMC_TOOLS_BIN=/path/to/kmc_tools
 ```
 
 ## 输入文件
@@ -153,7 +152,7 @@ target_7B/shared/per_copy.tsv             每个 copy 的大小、拷贝内重�
 target_7B/shared/report.json              输入路径与哈希、k、copy 数、拷贝内重复统计、耗时和峰值内存
 ```
 
-默认仅保留在每个 copy FASTA 中恰好出现 1 次的 canonical k-mer（自动剔除拷贝内部多态性微串联重复或反向重复）；如需旧版不排除拷贝内重复的行为，可加 `--allow-within-copy-duplicates`。TSV 中的 `1` 仅作两列格式占位，不是重测序深度。若交集为空，仍会输出空的 TSV/FASTA，继续前应检查报告。该 TSV 可直接作为 Bowtie1 脚本的两列输入，无需 KMC 建库或 dump 转换。
+仅保留在每个 copy FASTA 中恰好出现 1 次的 canonical k-mer（自动剔除拷贝内部多态性微串联重复或反向重复）。TSV 中的 `1` 仅作两列格式占位，不是重测序深度。若交集为空，仍会输出空的 TSV/FASTA，继续前应检查报告。该 TSV 可直接作为 Bowtie1 脚本的两列输入，无需 KMC 建库或 dump 转换。
 
 ### Bowtie1 批量筛选共有特异性 k-mer
 
@@ -193,7 +192,7 @@ python3 src/bowtie_shared_specific.py \
   --out-dir bowtie_specific -t 16
 ```
 
-输出 `bowtie_specific/<target>.shared-specific.tsv`（无表头 `kmer count`，保留输入计数）及 FASTA，可直接进入下述质量过滤。`classification.tsv` 包含每个参考的 `target_only`、`non_target_only`、`mixed`、`unmapped` 状态和保留标志；`<genome>.hits.tsv` 记录每条命中的 0-based half-open 区间和链方向。`summary.tsv` 汇总数量，`SUCCESS` 标志全部参考成功完成；失败目录不可用作最终结果。输出目录必须不存在；用新目录重跑。默认删除成功解析后的 SAM，可用 `--keep-sam` 保留。没有任何命中也会被剔除；多次目标内命中允许保留。旧的屏蔽/背景并集/差集脚本仅保留供旧流程使用，新流程不调用它们。
+输出 `bowtie_specific/<target>.shared-specific.tsv`（无表头 `kmer count`，保留输入计数）及 FASTA，可直接进入下述质量过滤。`classification.tsv` 包含每个参考的 `target_only`、`non_target_only`、`mixed`、`unmapped` 状态和保留标志；`<genome>.hits.tsv` 记录每条命中的 0-based half-open 区间和链方向。`summary.tsv` 汇总数量，`SUCCESS` 标志全部参考成功完成；失败目录不可用作最终结果。输出目录必须不存在；用新目录重跑。默认删除成功解析后的 SAM，可用 `--keep-sam` 保留。没有任何命中也会被剔除；多次目标内命中允许保留。
 
 ### Panel 质量过滤
 
@@ -272,9 +271,9 @@ python3 src/query_panel_kmc_mmap.py \
   --workers 4
 ```
 
-`query_mmap` 复用官方 KMC 3.2.4 C++ API 的签名、前缀表和二分查找逻辑，仅将后缀数组改为 Linux 只读 `mmap`（`MADV_RANDOM`）。程序会自动读取数据库的 `kmer_length`（支持任意 canonical 计数 KMC 库的 `k` 值，不再限制为 `k=31`），并在查询前通过内存前缀表跳过空桶、按 `.kmc_suf` 物理偏移排序后再单调顺序查找（同时保持原始 FASTA 顺序输出），无需整库扫描或构建中间的 `TaFTB1_7B.panel.k31` 与 `sample.target.k31` 数据库（`src/kmc_inter_dump.sh` 与 `src/kmc_inter_dump.slurm` 仅保留供旧版 KMC 交集流程使用）。
+`query_mmap` 复用官方 KMC 3.2.4 C++ API 的签名、前缀表和二分查找逻辑，仅将后缀数组改为 Linux 只读 `mmap`（`MADV_RANDOM`）。程序会自动读取数据库的 `kmer_length`（支持任意 canonical 计数 KMC 库的 `k` 值，不再限制为 `k=31`），并在查询前通过内存前缀表跳过空桶、按 `.kmc_suf` 物理偏移排序后再单调顺序查找（同时保持原始 FASTA 顺序输出），无需整库扫描或构建中间 panel/交集 KMC 数据库。
 
-默认情况下，`query_panel_kmc_mmap.py` 会输出完整 panel 的 canonical k-mer 计数（包含未检出的 `0` 计数，按 canonical k-mer 字典序排序），并在样本库存在 `stored_min_count > 1`（例如 `-ci2`，此时 `0` 表示 `< stored_min_count` 而非严格为 0）或计数触及 `counter_bytes` 上限时自动告警。如需与旧版 `kmc_tools simple intersect -ocleft` + `dump -s` 完全一致（跳过计数为 0 的 k-mer），可添加 `--nonzero-only`；如需保留 5 列原始 `query_mmap` 输出（`kmer_id`、`sequence`、`stored_count`、`stored_min_count`、`counter_bytes`），可使用 `--raw-out` 或 `--save-raw`。构建样本 KMC 数据库时应与 panel 使用一致的 canonical `k`（如 `k=31`）并设置足够的计数容量（`-cs1000000000`）；先前过滤或计数饱和造成的损失无法恢复。
+默认情况下，`query_panel_kmc_mmap.py` 会输出完整 panel 的 canonical k-mer 计数（包含未检出的 `0` 计数，按 canonical k-mer 字典序排序），并在样本库存在 `stored_min_count > 1`（例如 `-ci2`，此时 `0` 表示 `< stored_min_count` 而非严格为 0）或计数触及 `counter_bytes` 上限时自动告警。如需跳过计数为 0 的 k-mer，可添加 `--nonzero-only`；如需保留 5 列原始 `query_mmap` 输出（`kmer_id`、`sequence`、`stored_count`、`stored_min_count`、`counter_bytes`），可使用 `--raw-out` 或 `--save-raw`。构建样本 KMC 数据库时应与 panel 使用一致的 canonical `k`（如 `k=31`）并设置足够的计数容量（`-cs1000000000`）；先前过滤或计数饱和造成的损失无法恢复。
 
 如果项目已有 reads 计数流程，可直接使用其生成的 `*.realcount.tsv` 文件，无需再次计数。
 
@@ -421,13 +420,7 @@ python3 src/joint_ld_cn_genotype.py \
 | --- | --- |
 | `src/run_miniport.sh` | 为一个材料构建 miniprot 索引并生成 GFF |
 | `src/extract_sequences_by_region.sh` | 按区域提取合并 FASTA 和拆分后的拷贝 FASTA |
-| `src/mask_fasta_regions.sh` | 旧流程：使用 `N` 屏蔽候选区域 |
-| `src/batch_kmc_union.sh` | 旧流程：对输入目录中的 KMC 数据库求并集 |
-| `src/batch_kmc_inter.sh` | 旧流程：对各 copy 的 KMC 数据库求交集 |
-| `src/shared_kmers_memory.py` | 直接从独立 copy FASTA 在内存中求 canonical k-mer 交集（默认仅保留每拷贝恰好出现 1 次的 k-mer） |
-| `src/build_copy_background.sh` | 旧流程：构建非目标拷贝背景和完整背景 |
-| `src/kmc_subtract_dump.sh` | 旧流程：计算 KMC 差集并导出 TSV |
-| `src/kmc_inter_dump.sh` | 旧流程：计算两个 KMC 数据库的交集并导出 TSV |
+| `src/shared_kmers_memory.py` | 直接从独立 copy FASTA 在内存中求 canonical k-mer 交集（仅保留每拷贝恰好出现 1 次的 k-mer） |
 | `src/bowtie_shared_specific.py` | Bowtie1 全部精确命中、区域筛选及跨参考交集，构建 shared-specific panel |
 | `src/build_single_copy_anchors.py` | 构建跨泛基因组验证、空间独立且 GC 均衡的全基因组单拷贝锚点 panel |
 | `src/filter_target_specific_kmers.py` | 过滤 k-mer 并输出 panel TSV/FASTA 文件 |

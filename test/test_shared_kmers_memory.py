@@ -36,7 +36,7 @@ class SharedKmersMemoryTests(unittest.TestCase):
         self.assertEqual(unique_set - repeated_set, {c_uniq})
         self.assertGreater(skipped, 0)
 
-    def test_cli_excludes_within_copy_duplicates_by_default_and_allows_opt_in(self):
+    def test_cli_always_excludes_within_copy_duplicates_and_rejects_removed_flag(self):
         # Three copies sharing:
         # - k_ok ("AACGT"): occurs exactly once in all 3 copies
         # - k_rep_all ("CCGGT"): tandemly duplicated in all 3 copies
@@ -60,7 +60,7 @@ class SharedKmersMemoryTests(unittest.TestCase):
             for name, seq in copies.items():
                 (in_dir / name).write_text(">{}\n{}\n".format(name, seq))
 
-            # Default mode: strictly once per copy
+            # Strict mode: strictly once per copy
             out_strict = root / "out_strict"
             subprocess.run(
                 [
@@ -92,9 +92,9 @@ class SharedKmersMemoryTests(unittest.TestCase):
             self.assertEqual(int(rows[0]["within_copy_repeated_kmers"]), 1)
             self.assertEqual(int(rows[2]["within_copy_repeated_kmers"]), 2)
 
-            # Opt-in legacy mode: --allow-within-copy-duplicates
+            # Removed legacy flag must be rejected by CLI parser
             out_legacy = root / "out_legacy"
-            subprocess.run(
+            proc = subprocess.run(
                 [
                     sys.executable,
                     str(SCRIPT),
@@ -108,15 +108,11 @@ class SharedKmersMemoryTests(unittest.TestCase):
                     "--out-dir",
                     str(out_legacy),
                 ],
-                check=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-            legacy_kmers = [l.split("\t")[0] for l in (out_legacy / "T_shared.k5.tsv").read_text().splitlines()]
-            self.assertEqual(legacy_kmers, sorted([c_ok, c_rep_all, c_rep_one]))
-            legacy_report = json.loads((out_legacy / "report.json").read_text())
-            self.assertFalse(legacy_report["within_copy_uniqueness_filter"])
-            self.assertEqual(legacy_report["within_copy_duplicates_excluded"], 0)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(out_legacy.exists())
 
 
 if __name__ == "__main__":
