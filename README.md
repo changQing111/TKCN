@@ -1,20 +1,21 @@
 # TKCN
 
-TKCN (Targeted K-mer Copy Number Profiling) estimates copy numbers for duplicated genes or multi-copy gene families using k-mers that are shared by the target copies and specific relative to the background. Using wheat `TaFT-B1` as an example, this document describes the complete workflow: candidate-copy identification, sequence extraction, KMC set operations, and panel construction.
+TKCN (Targeted K-mer Copy Number Profiling) estimates copy numbers for duplicated genes or multi-copy gene families using k-mers shared by the target copies and specific to their genomic regions. Using wheat `TaFT-B1` as an example, the workflow is: candidate-copy identification → sequence extraction → in-memory shared k-mer intersection → Bowtie1 specificity filtering → panel QC → resequencing read counting → copy-number estimation.
 
 ## Method overview
 
 For a target copy group `T`, define:
 
 ```text
-target_shared = intersection of k-mers across every copy in the target group
-background = union of k-mers from masked genomes ∪ union of k-mers from non-target copies
-target_specific = target_shared - background
+K(copy) = set of canonical ACGT k-mers occurring strictly once in one copy FASTA
+target_shared = intersection of K(copy) across every copy in the target group
+S(target,j) = shared k-mers with target hits and no off-target hits in reference j
+target_specific = intersection of S(target,j) across all reference genomes
 ```
 
-All candidate copies are masked once at the reference-genome level before building the masked-base-genome background database. Consequently, changing the target group requires recalculating only intersections, unions, and differences among the small copy databases; the whole genome does not need to be masked again. The shared k-mers of the target group can be counted in resequencing reads, with the depth of single-copy markers used as the one-copy reference.
+`shared_kmers_memory.py` enumerates each copy's canonical k-mers (the lexicographically smaller of a sequence and its reverse complement), filters out k-mers occurring `>= 2` times within any copy (excluding within-copy tandem or inverted repeats), and intersects the sets in memory. It skips windows containing non-ACGT bases. No per-copy KMC databases are needed.
 
-For more complete definitions and caveats for batch k-mer set operations, see `README_WGS_multi_copy_batch_kmer_copy_number.md` in the repository root. For negative-binomial (NB) copy-number calling of target genes and single-copy markers, see `docs/nb-copy-number-estimation-method.md`.
+`bowtie_shared_specific.py` combines the shared k-mers from all targets into one FASTA with target identifiers, then maps it once to each complete, unmasked reference using Bowtie1 `-f -S -v 0 -a`. Both strands and all exact hits are considered. In each reference, a retained k-mer must have at least one target hit and no off-target hits; every full alignment interval must fit within one region belonging to that target. Only k-mers passing in every reference form the shared-specific panel. This replaces genome masking, background k-mer unions, and genome set subtraction; reusable Bowtie1 indexes provide the reference search step.
 
 ## Dependencies
 
@@ -24,17 +25,19 @@ The following software is required:
 | --- | --- |
 | `miniprot` | Search for candidate gene copies using protein sequences |
 | `samtools` | Extract FASTA sequences by genomic region |
-| `bedtools` | Mask candidate regions with `N` |
-| `KMC3` (`kmc`, `kmc_tools`) | Build k-mer databases and perform set operations |
-| `bash`, `awk`, `python3` | Run helper scripts and filter panels |
+| `Bowtie1` (`bowtie`, `bowtie-build`) | Exact all-hit mapping and reference indexing |
+| `KMC3` (`kmc`) | Build canonical k-mer databases from resequencing reads |
+| `query_mmap` (`src/query_mmap/build.sh`, C++14 `g++`) | Fast read-only `mmap` lookup of panel k-mers (any canonical `k` matching the KMC DB, sorted by physical `.kmc_suf` offset) directly against sample KMC databases without building panel KMC databases or scanning whole `.kmc_suf` files |
+| `bash`, GNU `awk`, `python3`, `SciPy` | Run helper scripts, panel filtering, `query_mmap` wrapper, and NB models; shared-kmer, Bowtie1, and `query_panel_kmc_mmap.py` scripts use the Python standard library only |
 
 All scripts support `-h/--help`. If a program is not on `PATH`, override its location with environment variables:
 
 ```bash
 export MINIPROT_BIN=/path/to/miniprot
 export SAMTOOLS_BIN=/path/to/samtools
-export BEDTOOLS=/path/to/bedtools
-export KMC_TOOLS_BIN=/path/to/kmc_tools
+export BOWTIE_BIN=/home/changq/my_data/bio_soft/bowtie-1.3.1-linux-x86_64/bowtie
+export BOWTIE_BUILD_BIN=/home/changq/my_data/bio_soft/bowtie-1.3.1-linux-x86_64/bowtie-build
+export QUERY_MMAP_BIN=/path/to/query_mmap
 ```
 
 ## Input files
@@ -54,7 +57,7 @@ Protein-alignment results must be filtered manually or by script: retain hits on
 
 ### Region files
 
-`extract_sequences_by_region.sh` and `mask_fasta_regions.sh` use one region per line in 1-based, closed-coordinate format:
+`extract_sequences_by_region.sh` uses one region per line in 1-based, closed-coordinate format:
 
 ```text
 Chr7B:10013330-10014587
@@ -62,7 +65,7 @@ Chr7B:10025677-10026934
 Chr7B:10038024-10039281
 ```
 
-The masking script converts these coordinates automatically to BED's 0-based, half-open format. Regions must cover each complete candidate copy; an omitted copy region incorrectly leaves its target sequence in the background.
+These region files are used for sequence extraction. Bowtie filtering uses the target/genome-specific region table below. Include all target copies in each reference; omitted target copies cause their hits to be classified as off-target.
 
 ### Copy-group table
 
@@ -75,7 +78,7 @@ JM47_Chr7B_copy01 JM47 7B copy_fasta/JM47_Chr7B_copy01.fasta
 CS_Chr7A_copy01 CS 7A copy_fasta/CS_Chr7A_copy01.fasta
 ```
 
-The first line is a header. In the examples below, `group` can instead represent a subgenome, functional class, or haplotype group. Each copy must have its own FASTA file and KMC database; do not build one database by combining different copies.
+The first line is a header. In the examples below, `group` can instead represent a subgenome, functional class, or haplotype group. Each copy must have its own FASTA file containing exactly one nonempty sequence record. These files are the direct inputs to the in-memory intersection.
 
 ## Quick start: identify candidate copies
 
@@ -116,120 +119,87 @@ test/TaFT-B1_split_fasta/CS_Chr7B_10013330_10014587.fasta
 
 Add the paths of these split FASTA files to `all_candidate_copy_list.tsv`.
 
-## Build k-mer databases
-
-### 1. Mask all candidate regions once
-
-For each reference genome, use a region file containing all candidate copies:
-
-```bash
-mkdir -p masked_base_genome
-
-bash src/mask_fasta_regions.sh \
-  -g /data/genome/CS.fa \
-  -r regions/CS.all_candidate_copies.txt \
-  -o masked_base_genome/CS.all_candidate_copies_masked.fa
-```
-
-### 2. Build masked-base-genome KMC databases and take their union
-
-```bash
-mkdir -p kmc_batch_db kmc_batch_tmp
-
-kmc -k31 -ci1 -fm -t16 \
-  masked_base_genome/CS.all_candidate_copies_masked.fa \
-  kmc_batch_db/CS.base_masked.k31 kmc_batch_tmp
-
-kmc -k31 -ci1 -fm -t16 \
-  masked_base_genome/JM47.all_candidate_copies_masked.fa \
-  kmc_batch_db/JM47.base_masked.k31 kmc_batch_tmp
-
-bash src/batch_kmc_union.sh \
-  -i kmc_batch_db \
-  -o kmc_batch_db/base_background_all.k31
-```
-
-`batch_kmc_union.sh` reads every `*.kmc_pre`/`*.kmc_suf` pair in the input directory and writes a KMC database plus the dump table `base_background_all.k31.tsv`. Do not place the output database in an input directory that will be scanned again, or use a distinct output prefix to prevent it from being included twice.
-
-### 3. Build one database for each candidate copy
-
-```bash
-while IFS=$'\t' read -r copy_id sample group fasta; do
-  [[ -z "$copy_id" || "$copy_id" == "copy_id" || "$copy_id" == \#* ]] && continue
-  kmc -k31 -ci1 -fm -t8 "$fasta" \
-    "kmc_batch_db/${copy_id}.k31" kmc_batch_tmp
-done < all_candidate_copy_list.tsv
-```
-
 ## Build a target-specific panel
 
-### Target shared k-mers
+### Target shared k-mers in memory
 
-Select the copy databases for the target group and calculate their intersection:
-
-```bash
-mkdir -p target_7B_kmc
-awk -v group=7B 'NR > 1 && $3 == group {print $1}' \
-  all_candidate_copy_list.tsv > target_7B_kmc/copies.list
-
-mkdir -p target_7B_kmc/input
-while read -r copy_id; do
-  ln -sf "../../kmc_batch_db/${copy_id}.k31.kmc_pre" \
-    "target_7B_kmc/input/${copy_id}.k31.kmc_pre"
-  ln -sf "../../kmc_batch_db/${copy_id}.k31.kmc_suf" \
-    "target_7B_kmc/input/${copy_id}.k31.kmc_suf"
-done < target_7B_kmc/copies.list
-
-bash src/batch_kmc_inter.sh \
-  -i target_7B_kmc/input \
-  -o target_7B_kmc/TaFTB1_7B.target_shared.k31
-```
-
-`batch_kmc_inter.sh` intersects all KMC databases in the input directory. Therefore, first create an input directory containing only the current target group. Alternatively, calculate the intersection explicitly in steps with `kmc_tools`:
+Collect only the target group's copy FASTAs in one directory, then run `shared_kmers_memory.py`. In this example, manifest paths are relative to the `TKCN/` working directory; `readlink -f` makes symlink sources absolute:
 
 ```bash
-kmc_tools simple \
-  kmc_batch_db/CS_Chr7B_copy01.k31 \
-  kmc_batch_db/JM47_Chr7B_copy01.k31 \
-  intersect target_7B_kmc/step1.k31
+mkdir -p target_7B/input
+while IFS=$'\t' read -r copy_id sample group fasta; do
+  [[ -z "$copy_id" || "$copy_id" == "copy_id" || "$copy_id" == \#* ]] && continue
+  [[ "$group" == "7B" ]] || continue
+  ln -s "$(readlink -f "$fasta")" "target_7B/input/${copy_id}.fasta"
+done < all_candidate_copy_list.tsv
 
-kmc_tools simple \
-  target_7B_kmc/step1.k31 \
-  kmc_batch_db/S4185_Chr7B_copy01.k31 \
-  intersect target_7B_kmc/TaFTB1_7B.target_shared.k31
+python3 src/shared_kmers_memory.py \
+  --input-dir target_7B/input \
+  --pattern '*.fasta' \
+  --target-id TaFTB1_7B \
+  -k 31 \
+  --out-dir target_7B/shared
 ```
 
-### Non-target-copy background and set difference
+`--pattern` is a nonrecursive glob (`*.fasta` by default); each matching file must contain one copy at least `k` bases long. Use a fresh input directory for each target and a new output directory for each run. Repeat this step separately for other targets, always using the same `k` before joint Bowtie1 filtering. Memory use depends on the unique k-mer sets of individual copies and their running intersection, rather than whole-genome k-mer databases.
 
-For multiple target genes, use `build_copy_background.sh` to create an “all other genes/copies union + base background” for each target:
+```text
+target_7B/shared/TaFTB1_7B_shared.k31.tsv  Headerless kmer/count table, count always 1
+target_7B/shared/TaFTB1_7B_shared.k31.fa   Shared canonical k-mers in FASTA format
+target_7B/shared/per_copy.tsv             Per-copy sizes, within-copy repeats, skipped windows, running intersection
+target_7B/shared/report.json              Input paths/hashes, k, copy count, within-copy repeat stats, timing and peak RSS
+```
+
+Only canonical k-mers occurring strictly once in every copy FASTA are kept (excluding variable within-copy micro-tandem or inverted repeats). The TSV count is always `1` (not resequencing depth). Empty intersections produce empty TSV/FASTA files; inspect the reports before proceeding. The TSV is directly compatible with the Bowtie1 script's two-column input format, so no KMC database or dump conversion is required.
+
+### Batch shared-specific filtering with Bowtie1
+
+Prepare three **tab-separated** tables (replace displayed spaces with tabs). Paths are relative to each manifest directory. Supply one row per target and the two-column TSV from `shared_kmers_memory.py`; all targets must use the same k. The script generates `all_targets.shared.fa` automatically from these TSVs; do not concatenate FASTAs manually.
+
+`targets.tsv`:
+
+```text
+target_id shared_tsv
+TaFTB1_7B target_7B/shared/TaFTB1_7B_shared.k31.tsv
+```
+
+`references.tsv`:
+
+```text
+genome_id fasta index_prefix
+CS /data/genome/CS.fa /data/bowtie_index/CS
+JM47 /data/genome/JM47.fa /data/bowtie_index/JM47
+```
+
+`target_regions.tsv`:
+
+```text
+target_id genome_id reference_name start end coordinate_system
+TaFTB1_7B CS Chr7B 10013330 10014587 1-based-closed
+TaFTB1_7B CS Chr7B 10025677 10026934 1-based-closed
+TaFTB1_7B JM47 Chr7B 20000 21500 1-based-closed
+```
+
+Replace example coordinates with all actual target-copy intervals in each reference. Supported coordinate systems: `1-based-closed` and `0-based-half-open`. Chromosome names must match the reference; every target/reference pair requires regions. Complete Bowtie1 `.ebwt` or `.ebwtl` indexes are reused; missing indexes are built. A blank `index_prefix` field builds under the output directory.
 
 ```bash
-bash src/build_copy_background.sh \
-  -g multi_copy_gene.txt \
-  -d kmer_intersect \
-  -b kmc_batch_db/base_background_all.k31 \
-  -o copy_background_kmc \
-  -t 32
+python3 src/bowtie_shared_specific.py \
+  --targets targets.tsv \
+  --references references.tsv \
+  --regions target_regions.tsv \
+  --out-dir bowtie_specific -t 16
 ```
 
-`kmer_intersect/<gene>/kmc_db/` must contain one KMC database for every copy of that gene. For the set difference of one target group, use:
-
-```bash
-bash src/kmc_subtract_dump.sh \
-  --tsv target_7B_kmc/TaFTB1_7B.target_specific.tsv \
-  target_7B_kmc/TaFTB1_7B.target_shared.k31 \
-  copy_background_kmc/TaFTB1_7B.background.k31 \
-  target_7B_kmc/TaFTB1_7B.target_specific.k31
-```
+Outputs are `bowtie_specific/<target>.shared-specific.tsv` (headerless `kmer count`, preserving input counts) and FASTA, ready for QC below. `classification.tsv` reports `target_only`, `non_target_only`, `mixed`, and `unmapped` status plus retention per reference. `<genome>.hits.tsv` records every alignment with 0-based half-open coordinates and strand. `summary.tsv` reports counts; `SUCCESS` marks completion across all references. Failed output directories are not final results. Use a new output directory for every run. SAM files are removed after successful parsing unless `--keep-sam` is set. Unmapped queries are excluded; multiple target-only hits are allowed.
 
 ### Panel quality filtering
 
-Filter the KMC dump table into a TSV and FASTA panel suitable for read counting:
+Filter the Bowtie1 shared-specific TSV into a TSV and FASTA panel suitable for read counting:
 
 ```bash
 python3 src/filter_target_specific_kmers.py \
-  target_7B_kmc/TaFTB1_7B.target_specific.tsv \
-  --out-prefix target_7B_kmc/TaFTB1_7B.panel \
+  bowtie_specific/TaFTB1_7B.shared-specific.tsv \
+  --out-prefix target_7B/TaFTB1_7B.panel \
   --anchor-fasta test/TaFT-B1.fasta \
   --min-spacing 10 \
   --id-prefix TaFTB1_7B
@@ -254,28 +224,54 @@ single_copy_gene_kmer_num/<marker>/*.realcount.tsv
 multi_copy_gene_kmer_num/TaFT-B1_copy_num/*.realcount.tsv
 ```
 
-Each count table must contain at least `kmer` and `count` columns. The sample name in each filename becomes the output `sample`. Example KMC read counting:
+Each count table must be a headerless two-column TSV (`kmer`, numeric `count`). The sample name in each filename becomes the output `sample`.
+
+First build `query_mmap` once (or point `QUERY_MMAP_BIN` / `--query-mmap` to an existing `query_mmap` binary):
 
 ```bash
-mkdir -p sample_kmc sample_count
+bash src/query_mmap/build.sh
+```
+
+Then build a canonical 31-mer KMC database for each resequencing sample (or reuse existing sample KMC databases) and query the panel FASTA directly via read-only `mmap`:
+
+```bash
+mkdir -p sample_kmc sample_count kmc_tmp
 
 printf '%s\n' sample_R1.fastq.gz sample_R2.fastq.gz > sample.reads.list
 
-kmc -k31 -ci1 -fq -t16 \
+kmc -k31 -ci1 -cs1000000000 -fq -t16 \
   @sample.reads.list \
   sample_kmc/sample.k31 kmc_tmp
 
-kmc_tools simple \
-  sample_kmc/sample.k31 \
-  target_7B_kmc/TaFTB1_7B.panel.repeat10000.k31 \
-  intersect \
-  sample_kmc/sample.target.k31
-
-kmc_tools transform sample_kmc/sample.target.k31 dump -s \
-  sample_count/sample.TaFT-B1.realcount.tsv
+python3 src/query_panel_kmc_mmap.py \
+  --db sample_kmc/sample.k31 \
+  --panel target_7B/TaFTB1_7B.panel.fa \
+  --out sample_count/sample.TaFT-B1.realcount.tsv
 ```
 
-`TaFTB1_7B.panel.repeat10000.k31` must be built from a panel FASTA repeated enough times that the repeat count exceeds the expected read k-mer depth; otherwise, genuine counts will not be retained in the KMC intersection.
+For multiple samples or a joint panel (e.g. `all_panels.k31.fa` with `membership.tsv`), query each sample database once in parallel and split directly into per-gene count tables:
+
+```bash
+# Batch query for one panel
+python3 src/query_panel_kmc_mmap.py \
+  --db-dir sample_kmc \
+  --panel target_7B/TaFTB1_7B.panel.fa \
+  --out-dir sample_count \
+  --workers 4
+
+# Batch query for a joint panel, split into <out-dir>/<role>/<gene_id>/<sample>.realcount.tsv
+python3 src/query_panel_kmc_mmap.py \
+  --db-dir sample_kmc \
+  --panel panels/joint_single5_multi_all/all_panels.k31.fa \
+  --membership panels/joint_single5_multi_all/membership.tsv \
+  --split-by-role \
+  --out-dir sample_count_split \
+  --workers 4
+```
+
+`query_mmap` uses the official KMC 3.2.4 C++ API lookup with read-only `mmap` (`MADV_RANDOM`) on `.kmc_suf`. It automatically adapts to the database's `kmer_length` (any canonical occurrence KMC database, not restricted to `k=31`), skips empty prefix buckets in RAM, and sorts lookups by physical `.kmc_suf` offset for monotonic forward I/O while emitting rows in the original FASTA order. Building intermediate panel/intersection KMC databases is no longer needed.
+
+By default, `query_panel_kmc_mmap.py` outputs all panel k-mers (including absent k-mers with count `0`) sorted by canonical k-mer, and emits warnings if the sample database has `stored_min_count > 1` (where `0` means `< stored_min_count`, not necessarily zero reads) or counter saturation. Pass `--nonzero-only` to omit count-0 k-mers, or `--raw-out` / `--save-raw` to retain the 5-column `query_mmap` output (`kmer_id`, `sequence`, `stored_count`, `stored_min_count`, `counter_bytes`). Use matching canonical `k` (e.g. `k=31`) and sufficient counter capacity (`-cs1000000000`) when building sample KMC databases; earlier filtering or count saturation cannot be recovered.
 
 If the project already has a read-counting workflow, you can use its generated `*.realcount.tsv` files directly instead of counting again.
 
@@ -299,7 +295,7 @@ python3 src/estimate_depth_from_realcount_nb.py joint \
   > ../single_copy_gene_kmer_num/single_copy_depth_nb_joint.tsv
 ```
 
-`nb_depth_estimate` in `single_copy_depth_nb_joint.tsv` is the one-copy reference used for subsequent copy-number estimation. For marker input-directory layout and optional parameters, see `../docs/nb-copy-number-estimation-method.md`.
+`nb_depth_estimate` in `single_copy_depth_nb_joint.tsv` is the one-copy reference used for subsequent copy-number estimation.
 
 ### 2. Estimate target-gene copy number with NB models
 
@@ -337,7 +333,84 @@ bash src/estimate_copy_from_realcount_depth.sh \
 
 For example, `--copy-half-window 0.1` labels values near `2.40-2.60` as `ambiguous_half_integer`, with `copy_call` set to `NA`. The forced-call output is recommended for the primary analysis; use the ambiguous-call output for sensitivity checks and low-confidence annotations.
 
-For NB input formats, output columns, and model details, see `../docs/nb-copy-number-estimation-method.md`. The root-level scripts documented there have identically named entry points in `TKCN/src`; these call the project's shared implementation to prevent divergence between two algorithms.
+For NB input formats, output columns, and model details, consult `src/estimate_depth_from_realcount_nb.py` and `src/estimate_copy_from_realcount_depth.sh --help`; these are self-contained implementations in this repository.
+
+### 4. Unified GC-corrected, anchor-normalized, block-level Bayesian calling (1x / 5x / 10x+)
+
+This unified protocol applies to low-depth (~1x), medium-depth (5x), and high-depth (10x–30x+) WGS. It replaces small single-copy gene baselines with a genome-wide, spatially spaced (`>= 100 kb`), GC-balanced single-copy anchor panel, and supports both gene-body panels and full conserved repeat-unit panels (with built-in outlier-block masking and `gene_body` vs `unit_flank` boundary concordance checking):
+
+```bash
+# 1) Build pan-genome-verified single-copy anchors (once per reference panel)
+python3 src/build_single_copy_anchors.py \
+  --references references.tsv \
+  --primary-genome CS \
+  --out-dir single_copy_anchors \
+  -k 31 --step 30000 --min-spacing 100000 --max-anchors 50000 -t 16
+
+# 2) Query anchors and target panel against sample KMC databases via query_mmap
+python3 src/query_panel_kmc_mmap.py \
+  --db-dir sample_kmc --panel single_copy_anchors/single_copy_anchors.k31.fa \
+  --out-dir counts_anchors --workers 4
+python3 src/query_panel_kmc_mmap.py \
+  --db-dir sample_kmc --panel target_7B/TaFTB1_7B_12kb.panel.fa \
+  --out-dir counts_target --workers 4
+
+# 3) Unified GC-corrected, chromosome-robust, block-level Bayesian copy-number calling (stdlib only)
+python3 src/estimate_copy_lowdepth.py \
+  --anchor-counts counts_anchors \
+  --anchor-panel single_copy_anchors/single_copy_anchors.k31.tsv \
+  --target-counts counts_target \
+  --target-panel target_7B/TaFTB1_7B_12kb.panel.tsv \
+  --gene-body-range 4742-6000 \
+  --block-size 500 --fragment-span 300 --bg-error-rate 0.01 \
+  --out TaFT-B1_calls.tsv \
+  --posterior-out TaFT-B1_posteriors.tsv \
+  --gc-profile-out TaFT-B1_gc_profile.tsv
+```
+
+`estimate_copy_lowdepth.py` uses Python's standard library only:
+- When `--anchor-panel` is supplied, automatically flags and excludes monosomic/trisomic or large-SV aneuploid chromosomes (`aneuploid_chroms=...`) from the single-copy baseline so chromosomal copy changes do not bias normalization or inflate dispersion.
+- Fits an Empirical Bayes GC-stratified single-copy depth curve and decomposes anchor residual variance into Compound-Poisson Fano inflation `phi_overlap_est` (e.g. short-insert PE R1–R2 overlap or read duplicates) plus multiplicative NB dispersion `alpha_anchor_nb` (`Var(Y) = phi * mu + alpha_nb * mu^2`), numerically safe up to high-depth (`>= 10x–30x`) libraries and avoiding false `-ci2` flags at high depth.
+- **High-depth outlier-block masking** (active by default when block count `>= 8` and expected fragments per block `>= 6.0`; disable via `--no-outlier-block-filter`): detects and masks isolated SNP/InDel/TE drop-out blocks (`< 0.25x` median) or unannotated repeat-spike blocks (`> 2.5x` median) with quasi-NB `|Z| >= 3.0`, preventing non-coding flank polymorphism from biasing 5x/10x+ repeat-unit estimates while remaining inactive at low depth (`~1x`) to prevent truncation bias.
+- **`gene_body` vs `unit_flank` dual-region concordance check** (enabled via `--gene-body-range START-END` or a `region` column in `--target-panel`): independently estimates gene-body and flanking repeat-unit copy numbers (`copy_estimate_gene`, `copy_estimate_flank`, `region_diff_z`). Under default `--region-policy auto`, concordant samples merge the full repeat unit (`full_unit`) for maximum precision, whereas samples with significant boundary discordance (`|diff| > 0.45` and `|Z| >= 3.0`, e.g. an uncharacterized shorter tandem repeat unit) automatically fall back to `gene_body_fallback` and emit `unit_boundary_discordant(...)` in `qc_flags` (guarded by `--min-gene-eff-frags 5.0` so short genes at ~1x remain merged).
+- Aggregates target k-mers into non-overlapping spatial blocks (avoiding read-overlap likelihood overconfidence), includes an explicit background error floor for `C = 0`, and outputs calibrated MAP integer calls (`copy_call`), posterior probabilities (`posterior_prob`), Bayes factors (`log10_bayes_factor`), confidence tiers (`HIGH`/`MEDIUM`/`LOW`), and full discrete posteriors (`--posterior-out`).
+
+### 5. Alignment-free flanking SNP / haplotype LD joint genotyping (optional for ~0.5x–1x populations)
+
+When genotyping a low-depth cohort (~0.5x–1x) alongside a high-depth reference panel with known copy numbers, you can run a **100% alignment-free** flanking-LD joint workflow directly from the already-built `-ci1` sample KMC databases (zero BWA/BAM alignment needed):
+
+```bash
+# 1) Alignment-free flanking SNP PL calling directly from sample -ci1 KMC DBs via query_mmap
+python3 src/call_flanking_snps_kmc.py \
+  --ref-vcf ref_flanking_Chr7B.vcf.gz \
+  --ref-fasta reference.fa \
+  --chrom Chr7B --target-pos 10147411 --flank-bp 500000 \
+  --exclude-start 10120000 --exclude-end 10180000 \
+  --bowtie-index CS_bowtie_index/CS \
+  --target-db-dir sample_1x_kmc \
+  --snp-panel-out TaFT-B1_flanking_snps_panel \
+  --summary-out TaFT-B1_flanking_snps_1x_summary.tsv \
+  -o TaFT-B1_flanking_combined_1x_pl.vcf
+
+# 2) Two-sided Li & Stephens HMM combining k-mer likelihoods with flanking SNP PLs
+python3 src/joint_ld_cn_genotype.py \
+  --vcf TaFT-B1_flanking_combined_1x_pl.vcf \
+  --ref-cn ref_highdepth_TaFT-B1_calls.tsv \
+  --min-ref-posterior 0.95 \
+  --kmer-posteriors TaFT-B1_lowdepth_posteriors.tsv \
+  --chrom Chr7B \
+  --target-pos 10147411 \
+  --flank-bp 500000 \
+  --exclude-start 10120000 --exclude-end 10180000 \
+  --mode inbred \
+  --out TaFT-B1_joint_ld_calls.tsv \
+  --posterior-out TaFT-B1_joint_ld_posteriors.tsv \
+  --loo-cv-out TaFT-B1_ref_ld_loocv.tsv
+```
+
+`call_flanking_snps_kmc.py` selects isolated flanking biallelic SNPs (excluding CNV-interior PSVs and variants with neighbors within `±(k//2 + 1)` bp), verifies strict single-copy allele k-mers via `--bowtie-index` (REF=1 hit, ALT=0 hits) and/or empirical reference KMC databases (`--ref-db-list`/`--ref-db-dir`, optionally paired with `--ref-depths` from `estimate_copy_lowdepth.py` for repeat-rich polyploid genomes), queries target `-ci1` KMC DBs in parallel with `query_mmap`, masks repeat-outlier counts, and writes exact binomial `GT:AD:PL` calls ready for `joint_ld_cn_genotype.py`. Once built, pass `--snp-panel TaFT-B1_flanking_snps_panel.tsv` to genotype future cohorts directly without re-reading the reference VCF/FASTA.
+
+`joint_ld_cn_genotype.py` uses Python's standard library only, automatically excludes paralogous SNPs inside `--exclude-start..--exclude-end`, reads raw low-depth `PL`/`GL` genotype likelihoods (informative even at 1 read per SNP where hard `GT` is `./.`), evaluates reference-panel LD predictability via `--loo-cv-out`, supports both `--mode inbred` (homozygous lines, `O(M*K)`) and `--mode diploid` (`O(M*K^2)`), and applies a recurrent-CNV mutation floor (`--cnv-mut-rate 0.02`) so strong k-mer evidence can override LD and flag putative recurrent CNV mutations (`ld_kmer_discordant`).
 
 ## Script index
 
@@ -345,24 +418,25 @@ For NB input formats, output columns, and model details, see `../docs/nb-copy-nu
 | --- | --- |
 | `src/run_miniport.sh` | Build a miniprot index and generate a GFF for one accession |
 | `src/extract_sequences_by_region.sh` | Extract a combined FASTA and split copy FASTA files by region |
-| `src/mask_fasta_regions.sh` | Mask candidate regions with `N` |
-| `src/batch_kmc_union.sh` | Take the union of KMC databases in an input directory |
-| `src/batch_kmc_inter.sh` | Take the intersection of KMC databases in an input directory |
-| `src/build_copy_background.sh` | Build the non-target-copy background and complete background |
-| `src/kmc_subtract_dump.sh` | Calculate a KMC set difference and export a TSV |
+| `src/shared_kmers_memory.py` | Intersect canonical k-mer sets directly from individual copy FASTAs in memory (retaining only k-mers occurring strictly once per copy) |
+| `src/bowtie_shared_specific.py` | Bowtie1 shared-specific panel construction |
+| `src/build_single_copy_anchors.py` | Build pan-genome-verified, spatially spaced, GC-balanced single-copy anchor panels |
 | `src/filter_target_specific_kmers.py` | Filter k-mers and write panel TSV/FASTA files |
+| `src/query_mmap/build.sh` | Patch official KMC 3.2.4 API for read-only `mmap` suffix access and compile `query_mmap` |
+| `src/query_panel_kmc_mmap.py` | Fast `query_mmap` panel lookup against single or batch sample KMC databases (with optional joint-panel membership splitting) |
 | `src/estimate_depth_from_realcount_nb.py` | Estimate marker NB parameters and joint single-copy depth |
 | `src/estimate_copy_from_realcount_depth.sh` | Estimate integer and continuous copy numbers from target counts and single-copy depth |
+| `src/estimate_copy_lowdepth.py` | Unified (1x/5x/10x+) GC-corrected, chromosome-robust, Compound-Poisson-NB block-level Bayesian caller with outlier-block masking and `gene_body`/`unit_flank` boundary concordance fallback |
+| `src/call_flanking_snps_kmc.py` | Alignment-free flanking SNP allele k-mer `PL` caller directly from sample KMC databases via `query_mmap` |
+| `src/joint_ld_cn_genotype.py` | Joint Bayesian copy-number caller combining TKCN k-mer likelihoods with two-sided Li & Stephens flanking SNP/haplotype LD |
 
 ## Notes
 
 - A KMC database consists of `.kmc_pre` and `.kmc_suf` files; always move or copy them together.
-- The input for target shared k-mers must contain only the current target group. Do not put all copy databases directly in one intersection directory.
-- The base background must come from genomes with all candidate copies masked. Do not subtract target-copy k-mers directly from the full genome.
-- The more complete the candidate-copy set `C_all`, the more reliable the non-target background. Unannotated copies increase the number of falsely specific k-mers.
+- The input for target shared k-mers must contain only the current target group, with one record per copy FASTA. Do not mix other targets into the same input directory.
 - Validate k-mer panels using independent accessions or read datasets. Flag low-depth samples and copy estimates near half-integers as low confidence.
-- The scripts in this directory handle candidate regions and k-mer-panel construction only. NB copy-number statistics scripts and tests are located in the repository root.
+- The scripts in this directory cover candidate regions, k-mer-panel construction, and NB copy-number estimation. Generated `panels/` data are kept locally and excluded from Git.
 
 ## Test data
 
-`test/TaFT-B1.fasta` is the anchor FASTA used by `filter_target_specific_kmers.py` to annotate k-mer positions in panel output and to apply `--min-spacing` thinning. It is not a complete reference genome and cannot be used as the `-f` input to `extract_sequences_by_region.sh`. `test/` also contains protein sequences, region lists, and sample/accession lists that can be used to check input formats. Before running the workflow, ensure that `samtools`, `bedtools`, `kmc`, `kmc_tools`, and `miniprot` are installed, and adjust commands for local paths as needed.
+`test/TaFT-B1.fasta` is the anchor FASTA used by `filter_target_specific_kmers.py` to annotate k-mer positions in panel output and to apply `--min-spacing` thinning. It is not a complete reference genome and cannot be used as the `-f` input to `extract_sequences_by_region.sh`. `test/` also contains protein sequences, region lists, and sample/accession lists that can be used to check input formats. Before running the workflow, ensure that `samtools`, `bowtie`, `bowtie-build`, `kmc`, `miniprot`, and `query_mmap` (built via `bash src/query_mmap/build.sh` or set via `QUERY_MMAP_BIN`) are installed, and adjust commands for local paths as needed.
