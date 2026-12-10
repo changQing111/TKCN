@@ -296,6 +296,309 @@ class LowDepthCopyTests(unittest.TestCase):
             self.assertLess(float(row["global_single_copy_depth"]), 1.03)
             self.assertLess(float(row["alpha_anchor_nb"]), 0.05)
 
+    def test_high_depth_15x_no_false_ci2_and_high_copy_calling(self):
+        rng = random.Random(20261210)
+        # Simulate 15x -ci1 library with 0.5% novel-SNP zero-count anchors and R1-R2 overlap (p2=0.15)
+        # At 15x, genuine singletons (count==1) naturally occur 0 times -> must NOT raise ci2_suspect.
+        p2_true = 0.15
+        lam_frag = 15.0 / (1.0 + p2_true)
+        recs = []
+        for i in range(1, 5001):
+            if i <= 25:
+                cnt = 0  # 0.5% anchors hit by sample-private SNP
+            else:
+                n_frags = sample_poisson(lam_frag, rng)
+                cnt = sum(2 if rng.random() < p2_true else 1 for _ in range(n_frags))
+            recs.append((make_kmer_with_gc(15, 50000 + i), cnt))
+
+        model = ld.fit_anchor_model(recs, bin_width=5.0, shrinkage_n0=50.0)
+        self.assertFalse(model["ci2_suspect"])
+        self.assertGreater(model["global_depth"], 14.5)
+        self.assertLess(model["global_depth"], 15.5)
+        # Compound-Poisson should remain numerically finite and capture overlap at 15x
+        self.assertTrue(math.isfinite(model["phi_overlap_est"]))
+        self.assertGreater(model["phi_overlap_est"], 1.05)
+
+    def test_outlier_block_masking_at_10x_fixes_snp_dropout_and_spike(self):
+        rng = random.Random(20261211)
+        # 10x depth, 24 blocks of 500bp (12kb repeat unit), true CN = 4.
+        # Inject 3 drop-out blocks (count=0, e.g. novel flank SNP/TE) and 1 repeat-spike block (4x).
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            anc_dir = root / "anc"
+            tgt_dir = root / "tgt"
+            anc_dir.mkdir()
+            tgt_dir.mkdir()
+
+            seen = set()
+            idx = 0
+            with (anc_dir / "S10x.realcount.tsv").open("w") as af:
+                for _ in range(2000):
+                    while True:
+                        idx += 1
+                        k = make_kmer_with_gc(15, idx)
+                        if k not in seen:
+                            seen.add(k)
+                            break
+                    af.write("{}\t{}\n".format(k, sample_poisson(10.0, rng)))
+
+            panel_tsv = root / "unit.panel.tsv"
+            with panel_tsv.open("w", newline="") as pf, (tgt_dir / "S10x.realcount.tsv").open("w") as tf:
+                pf.write("kmer\tcount\tgc_percent\tmax_homopolymer\tentropy\tanchor_id\tanchor_start\tanchor_end\tstrand\n")
+                for b in range(24):
+                    if b in (2, 7, 19):
+                        blk_c = 0  # drop-out block
+                    elif b == 14:
+                        blk_c = 160  # unannotated repeat spike (4x of true 40x)
+                    else:
+                        blk_c = sample_poisson(4.0 * 10.0, rng)
+                    for j in range(30):
+                        while True:
+                            idx += 1
+                            k = make_kmer_with_gc(15, idx)
+                            if k not in seen:
+                                seen.add(k)
+                                break
+                        pos1 = b * 500 + j * 15 + 1
+                        pf.write("{}\t1\t48.39\t3\t1.9\tu\t{}\t{}\t+\n".format(k, pos1, pos1 + 30))
+                        tf.write("{}\t{}\n".format(k, blk_c))
+
+            out_filtered = root / "filtered.tsv"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--anchor-counts",
+                    str(anc_dir),
+                    "--target-counts",
+                    str(tgt_dir),
+                    "--target-panel",
+                    str(panel_tsv),
+                    "-o",
+                    str(out_filtered),
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            with out_filtered.open() as fh:
+                row = list(csv.DictReader(fh, delimiter="\t"))[0]
+            self.assertEqual(int(row["target_blocks_masked"]), 4)
+            self.assertEqual(int(row["target_blocks"]), 20)
+            self.assertEqual(int(row["copy_call"]), 4)
+            self.assertEqual(row["call_confidence"], "HIGH")
+            self.assertLess(abs(float(row["copy_estimate_gc"]) - 4.0), 0.25)
+            self.assertIn("outlier_blocks_masked=4", row["qc_flags"])
+
+            # Verify --no-outlier-block-filter disables masking
+            out_unfiltered = root / "unfiltered.tsv"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--anchor-counts",
+                    str(anc_dir),
+                    "--target-counts",
+                    str(tgt_dir),
+                    "--target-panel",
+                    str(panel_tsv),
+                    "--no-outlier-block-filter",
+                    "-o",
+                    str(out_unfiltered),
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            with out_unfiltered.open() as fh:
+                row_u = list(csv.DictReader(fh, delimiter="\t"))[0]
+            self.assertEqual(int(row_u["target_blocks_masked"]), 0)
+            self.assertEqual(int(row_u["target_blocks"]), 24)
+
+    def test_dual_region_concordance_and_gene_body_fallback(self):
+        rng = random.Random(20261212)
+        # 10x WGS on a 12kb repeat unit (24 blocks of 500bp):
+        #   gene_body = 4501-6500 (blocks 9..12, 2kb -> ~67 eff frags/copy at 10x)
+        #   unit_flank = remaining 10kb (20 blocks)
+        # Sample S_full:  true CN=3 across entire 12kb unit -> concordant -> call_region_used = full_unit, CN=3
+        # Sample S_short: true CN=3 in 2kb gene_body (and 1kb adjacent), but remaining 9kb flank is CN=1
+        #                 -> naive full unit average would be ~1.5 (wrongly called 2!),
+        #                    auto policy detects unit_boundary_discordant and falls back to gene_body -> CN=3!
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            anc_dir = root / "anc"
+            tgt_dir = root / "tgt"
+            anc_dir.mkdir()
+            tgt_dir.mkdir()
+
+            seen = set()
+            idx = 0
+            anchor_kmers = []
+            for _ in range(2000):
+                while True:
+                    idx += 1
+                    k = make_kmer_with_gc(15, idx)
+                    if k not in seen:
+                        seen.add(k)
+                        anchor_kmers.append(k)
+                        break
+
+            panel_tsv = root / "unit12kb.panel.tsv"
+            panel_tsv_col = root / "unit12kb_regioncol.panel.tsv"
+            target_kmers = []
+            with panel_tsv.open("w", newline="") as pf, panel_tsv_col.open("w", newline="") as pfc:
+                pf.write("kmer\tcount\tgc_percent\tmax_homopolymer\tentropy\tanchor_id\tanchor_start\tanchor_end\tstrand\n")
+                pfc.write("kmer\tcount\tgc_percent\tmax_homopolymer\tentropy\tanchor_id\tanchor_start\tanchor_end\tstrand\tregion\n")
+                for b in range(24):
+                    reg = "gene_body" if 9 <= b <= 12 else "unit_flank"
+                    for j in range(30):
+                        while True:
+                            idx += 1
+                            k = make_kmer_with_gc(15, idx)
+                            if k not in seen:
+                                seen.add(k)
+                                break
+                        pos1 = b * 500 + j * 15 + 1
+                        target_kmers.append((k, b, pos1))
+                        pf.write("{}\t1\t48.39\t3\t1.9\tu12k\t{}\t{}\t+\n".format(k, pos1, pos1 + 30))
+                        pfc.write("{}\t1\t48.39\t3\t1.9\tu12k\t{}\t{}\t+\t{}\n".format(k, pos1, pos1 + 30, reg))
+
+            for sample in ("S_full", "S_short"):
+                with (anc_dir / "{}.realcount.tsv".format(sample)).open("w") as af:
+                    for k in anchor_kmers:
+                        af.write("{}\t{}\n".format(k, sample_poisson(10.0, rng)))
+                with (tgt_dir / "{}.realcount.tsv".format(sample)).open("w") as tf:
+                    # Simulate realistic independent 300bp fragments across each 500bp block (scale = 500/300)
+                    blk_counts = {}
+                    scale = 500.0 / 300.0
+                    for b in range(24):
+                        if sample == "S_full":
+                            true_blk_c = 3.0
+                        else:
+                            # Short 3kb tandem repeat covering gene_body (blocks 9..12) + 2 adjacent blocks
+                            true_blk_c = 3.0 if 8 <= b <= 13 else 1.0
+                        n_frags = sample_poisson(true_blk_c * 10.0 * scale, rng)
+                        blk_counts[b] = round(n_frags / scale)
+                    for k, b, _ in target_kmers:
+                        tf.write("{}\t{}\n".format(k, blk_counts[b]))
+
+            # 1) Test via --gene-body-range with default --region-policy auto
+            out_auto = root / "auto.tsv"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--anchor-counts",
+                    str(anc_dir),
+                    "--target-counts",
+                    str(tgt_dir),
+                    "--target-panel",
+                    str(panel_tsv),
+                    "--gene-body-range",
+                    "4501-6500",
+                    "-o",
+                    str(out_auto),
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            with out_auto.open() as fh:
+                rows = {r["sample"]: r for r in csv.DictReader(fh, delimiter="\t")}
+
+            r_full = rows["S_full"]
+            self.assertEqual(r_full["call_region_used"], "full_unit")
+            self.assertEqual(int(r_full["copy_call"]), 3)
+            self.assertEqual(r_full["call_confidence"], "HIGH")
+            self.assertNotIn("unit_boundary_discordant", r_full["qc_flags"])
+
+            r_short = rows["S_short"]
+            self.assertEqual(r_short["call_region_used"], "gene_body_fallback")
+            self.assertEqual(int(r_short["copy_call"]), 3)
+            self.assertEqual(r_short["call_confidence"], "HIGH")
+            self.assertGreater(float(r_short["copy_estimate_gene"]), 2.6)
+            self.assertLess(float(r_short["copy_estimate_flank"]), 1.8)
+            self.assertGreater(float(r_short["region_diff_z"]), 3.0)
+            self.assertIn("unit_boundary_discordant", r_short["qc_flags"])
+            self.assertIn("gene_body_fallback", r_short["qc_flags"])
+
+            # 2) Test reading region column directly from panel TSV with --region-policy full_only
+            out_full_only = root / "full_only.tsv"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--anchor-counts",
+                    str(anc_dir),
+                    "--target-counts",
+                    str(tgt_dir),
+                    "--target-panel",
+                    str(panel_tsv_col),
+                    "--region-policy",
+                    "full_only",
+                    "-o",
+                    str(out_full_only),
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            with out_full_only.open() as fh:
+                rows_fo = {r["sample"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertEqual(rows_fo["S_short"]["call_region_used"], "full_unit")
+            self.assertIn("unit_boundary_discordant", rows_fo["S_short"]["qc_flags"])
+            self.assertNotIn("gene_body_fallback", rows_fo["S_short"]["qc_flags"])
+
+    def test_dual_region_low_depth_guard_keeps_full_unit(self):
+        # At ~1x depth on a short 1.2kb gene body (~3 eff frags < min_gene_eff_frags=5.0),
+        # dual-region check should flag low_gene_eff_for_region_check and keep full_unit merged.
+        gene_blocks = [
+            {
+                "region": "gene_body",
+                "block_id": 0,
+                "kmer_count": 20,
+                "covered_bp": 450,
+                "sum_obs": 60.0,
+                "sum_exp": 20.0,
+                "eff_obs": 4.5,
+                "eff_lam1": 1.5,
+            },
+            {
+                "region": "gene_body",
+                "block_id": 1,
+                "kmer_count": 20,
+                "covered_bp": 450,
+                "sum_obs": 60.0,
+                "sum_exp": 20.0,
+                "eff_obs": 4.5,
+                "eff_lam1": 1.5,
+            },
+        ]
+        flank_blocks = [
+            {
+                "region": "unit_flank",
+                "block_id": b,
+                "kmer_count": 50,
+                "covered_bp": 450,
+                "sum_obs": 50.0,
+                "sum_exp": 50.0,
+                "eff_obs": 1.5,
+                "eff_lam1": 1.5,
+            }
+            for b in range(20)
+        ]
+        chk = ld.evaluate_region_concordance(
+            gene_blocks,
+            flank_blocks,
+            phi=1.1,
+            alpha_base=0.05,
+            bg_error_rate=0.01,
+            min_gene_eff_frags=5.0,
+        )
+        self.assertTrue(chk["low_gene_eff"])
+        self.assertFalse(chk["checked"])
+        self.assertFalse(chk["discordant"])
+
 
 if __name__ == "__main__":
     unittest.main()

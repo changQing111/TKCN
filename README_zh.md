@@ -338,9 +338,9 @@ bash src/estimate_copy_from_realcount_depth.sh \
 
 NB 输入格式、输出列和模型细节以本目录中的 `src/estimate_depth_from_realcount_nb.py` 和 `src/estimate_copy_from_realcount_depth.sh --help` 为准；这两个脚本在本仓库中是自包含实现。
 
-### 4. 低深度（~1×）GC 校正与分块贝叶斯拷贝数分型
+### 4. 统一多深度（1× / 5× / 10×+）GC 校正与分块贝叶斯拷贝数分型
 
-针对 ~0.5×–3× 低深度测序数据，建议将目标 panel 拓展到完整共有重复单元（质控时设 `--min-spacing 0`），样本 KMC 库强制使用 `-ci1` 构建并在 `query_panel_kmc_mmap.py` 查询时保留 `0` 计数，并用全基因组稀疏单拷贝锚点 panel（间隔 ≥100 kb、覆盖各 GC 区间）替代少量单拷贝基因基线：
+本统一方案适用于低深度（~1×）、中深度（5×）及高深度（10×–30×+）重测序数据：全面采用跨泛基因组验证的稀疏单拷贝锚点 panel（间隔 ≥100 kb、覆盖全染色体与宽 GC 梯度）替代少量单拷贝基因基线，同时支持纯基因体 panel 与完整共有重复单元 panel（并内置 5×/10×+ 异常分块稳健过滤与 `gene_body` vs `unit_flank` 边界一致性自动回退机制）：
 
 ```bash
 # 1) 基于泛基因组 Bowtie1 索引构建全基因组稀疏单拷贝锚点 panel（仅需建一次）
@@ -350,7 +350,7 @@ python3 src/build_single_copy_anchors.py \
   --out-dir single_copy_anchors \
   -k 31 --step 30000 --min-spacing 100000 --max-anchors 50000 -t 16
 
-# 2) 通过 query_mmap 分别查询单拷贝锚点与目标完整重复单元 panel（保留 0 计数）
+# 2) 通过 query_mmap 分别查询单拷贝锚点与目标 panel（保留 0 计数）
 python3 src/query_panel_kmc_mmap.py \
   --db-dir sample_kmc --panel single_copy_anchors/single_copy_anchors.k31.fa \
   --out-dir counts_anchors --workers 4
@@ -358,22 +358,25 @@ python3 src/query_panel_kmc_mmap.py \
   --db-dir sample_kmc --panel target_7B/TaFTB1_7B_12kb.panel.fa \
   --out-dir counts_target --workers 4
 
-# 3) GC 校正 + 染色体非整倍体稳健过滤 + 复合泊松-NB 分块贝叶斯拷贝数分型（仅需 Python 标准库）
+# 3) 统一 GC 校正 + 非整倍体稳健过滤 + 异常分块过滤 + 双区域边界自检贝叶斯分型（仅需 Python 标准库）
 python3 src/estimate_copy_lowdepth.py \
   --anchor-counts counts_anchors \
   --anchor-panel single_copy_anchors/single_copy_anchors.k31.tsv \
   --target-counts counts_target \
   --target-panel target_7B/TaFTB1_7B_12kb.panel.tsv \
+  --gene-body-range 4742-6000 \
   --block-size 500 --fragment-span 300 --bg-error-rate 0.01 \
-  --out TaFT-B1_lowdepth_calls.tsv \
-  --posterior-out TaFT-B1_lowdepth_posteriors.tsv \
-  --gc-profile-out TaFT-B1_lowdepth_gc_profile.tsv
+  --out TaFT-B1_calls.tsv \
+  --posterior-out TaFT-B1_posteriors.tsv \
+  --gc-profile-out TaFT-B1_gc_profile.tsv
 ```
 
 `estimate_copy_lowdepth.py` 仅使用 Python 标准库：
 - 提供 `--anchor-panel` 时，自动检测并从单拷贝基线中剔除单体/三体或大片段 SV 引起的异常染色体（在 `qc_flags` 中标记 `aneuploid_chroms=...`），避免非整倍体拖偏深度基线或虚增过离散度。
-- 基于独立锚点拟合经验贝叶斯 GC 分箱单拷贝深度曲线，并通过复合泊松-负二项剖面极大似然将锚点残差方差分解为常数 Fano 因子 `phi_overlap_est`（捕捉短插入片段 PE R1–R2 重叠或读段重复）与乘性覆盖过离散 `alpha_anchor_nb`（$\mathrm{Var}(Y) = \phi \mu + \alpha_{\mathrm{nb}} \mu^2$），避免低深度下高估 $C \ge 2$ 拷贝的方差。
-- 将目标 k-mer 聚合到非重叠空间区块、为 `C = 0` 设置背景误差底噪并自动检测疑似 `-ci2` 数据库；输出经校准的整数拷贝数判定（`copy_call`）、后验概率（`posterior_prob`）、贝叶斯因子（`log10_bayes_factor`）、置信度分级（`HIGH`/`MEDIUM`/`LOW`）以及可用于下游 LD 联合分型的完整离散后验表（`--posterior-out`）。
+- 基于独立锚点拟合经验贝叶斯 GC 分箱单拷贝深度曲线，并通过全对数空间复合泊松-负二项剖面极大似然将锚点残差方差分解为常数 Fano 因子 `phi_overlap_est` 与乘性覆盖过离散 `alpha_anchor_nb`（$\mathrm{Var}(Y) = \phi \mu + \alpha_{\mathrm{nb}} \mu^2$），支持高达 10×–30×+ 深度稳定计算，并避免高深度 `-ci1` 库误报 `ci2_suspect`。
+- **5×/10×+ 异常分块稳健过滤**（默认在分块数 `>= 8` 且单块期望有效片段数 `>= 6.0` 时自动启用；可通过 `--no-outlier-block-filter` 关闭）：联合相对比值（`< 0.25×` 跌零块或 `> 2.5×` 重复尖峰块）与准 NB 显著性检验（`|Z| >= 3.0`），精准屏蔽完整重复单元侧翼中由未组装品种新 SNP/InDel/TE 插入引起的局部 drop-out 或微重复尖峰，同时在 ~1× 低深度下自动静默以杜绝截断偏差。
+- **`gene_body` vs `unit_flank` 双区域边界一致性自检与自动回退**（通过 `--gene-body-range START-END` 或 panel TSV 中的 `region` 列启用）：独立估算基因体与扩展重复单元侧翼的拷贝数（`copy_estimate_gene`、`copy_estimate_flank`、`region_diff_z`）。默认 `--region-policy auto` 下，一致样本合并完整单元（`full_unit`）获得最高精度；若出现显著边界不一致（`|diff| > 0.45` 且 `|Z| >= 3.0`，如某未组装材料携带更短的新型串联重复单元或侧翼截短），自动回退仅以 `gene_body` 判读（`gene_body_fallback`）并在 `qc_flags` 中标记 `unit_boundary_discordant(...)`（受 `--min-gene-eff-frags 5.0` 保护，防止极低深度短基因误触发回退）。
+- 将目标 k-mer 聚合到非重叠空间区块、为 `C = 0` 设置背景误差底噪，输出经校准的整数拷贝数判定（`copy_call`）、后验概率（`posterior_prob`）、贝叶斯因子（`log10_bayes_factor`）、置信度分级（`HIGH`/`MEDIUM`/`LOW`）以及完整离散后验表（`--posterior-out`）。
 
 ### 5. 全免比对侧翼 SNP / 单倍型 LD 联合分型（~0.5×–1× 群体可选进阶）
 
@@ -432,7 +435,7 @@ python3 src/joint_ld_cn_genotype.py \
 | `src/query_panel_kmc_mmap.py` | 基于 `query_mmap` 快速查询单样本/批量 KMC 数据库并输出 `*.realcount.tsv`（支持联合 panel 按 membership 拆分） |
 | `src/estimate_depth_from_realcount_nb.py` | 估算标记的 NB 参数和联合单拷贝深度 |
 | `src/estimate_copy_from_realcount_depth.sh` | 根据目标计数和单拷贝深度估算整数及连续拷贝数 |
-| `src/estimate_copy_lowdepth.py` | 面向低深度（~1×）的 GC 校正、非整倍体稳健、复合泊松-NB 分块贝叶斯拷贝数分型 |
+| `src/estimate_copy_lowdepth.py` | 统一多深度（1×/5×/10×+）GC 校正、非整倍体稳健、复合泊松-NB 分块贝叶斯分型（含异常分块过滤与 `gene_body`/`unit_flank` 双区域自检回退） |
 | `src/call_flanking_snps_kmc.py` | 基于 `query_mmap` 直接从样本 KMC 库免比对提取侧翼单拷贝 SNP 基因型似然（`GT:AD:PL`） |
 | `src/joint_ld_cn_genotype.py` | 基于双向 Li & Stephens 单倍型 HMM 联合 TKCN k-mer 似然与侧翼 SNP/LD 的低深度拷贝数分型 |
 

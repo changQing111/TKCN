@@ -336,9 +336,9 @@ For example, `--copy-half-window 0.1` labels values near `2.40-2.60` as `ambiguo
 
 For NB input formats, output columns, and model details, consult `src/estimate_depth_from_realcount_nb.py` and `src/estimate_copy_from_realcount_depth.sh --help`; these are self-contained implementations in this repository.
 
-### 4. Low-depth (~1x) GC-corrected block-level Bayesian calling
+### 4. Unified GC-corrected, anchor-normalized, block-level Bayesian calling (1x / 5x / 10x+)
 
-For low-depth sequencing (~0.5x–3x), expand the target panel to the full conserved repeat unit (using `--min-spacing 0`), build sample KMC databases with `-ci1` (keeping zero counts during `query_panel_kmc_mmap.py`), and replace small single-copy gene baselines with a genome-wide, spatially spaced (`>= 100 kb`), GC-balanced single-copy anchor panel:
+This unified protocol applies to low-depth (~1x), medium-depth (5x), and high-depth (10x–30x+) WGS. It replaces small single-copy gene baselines with a genome-wide, spatially spaced (`>= 100 kb`), GC-balanced single-copy anchor panel, and supports both gene-body panels and full conserved repeat-unit panels (with built-in outlier-block masking and `gene_body` vs `unit_flank` boundary concordance checking):
 
 ```bash
 # 1) Build pan-genome-verified single-copy anchors (once per reference panel)
@@ -348,7 +348,7 @@ python3 src/build_single_copy_anchors.py \
   --out-dir single_copy_anchors \
   -k 31 --step 30000 --min-spacing 100000 --max-anchors 50000 -t 16
 
-# 2) Query anchors and target panel against sample -ci1 KMC databases via query_mmap
+# 2) Query anchors and target panel against sample KMC databases via query_mmap
 python3 src/query_panel_kmc_mmap.py \
   --db-dir sample_kmc --panel single_copy_anchors/single_copy_anchors.k31.fa \
   --out-dir counts_anchors --workers 4
@@ -356,22 +356,25 @@ python3 src/query_panel_kmc_mmap.py \
   --db-dir sample_kmc --panel target_7B/TaFTB1_7B_12kb.panel.fa \
   --out-dir counts_target --workers 4
 
-# 3) GC-corrected, chromosome-robust, block-level Bayesian copy-number calling (stdlib only)
+# 3) Unified GC-corrected, chromosome-robust, block-level Bayesian copy-number calling (stdlib only)
 python3 src/estimate_copy_lowdepth.py \
   --anchor-counts counts_anchors \
   --anchor-panel single_copy_anchors/single_copy_anchors.k31.tsv \
   --target-counts counts_target \
   --target-panel target_7B/TaFTB1_7B_12kb.panel.tsv \
+  --gene-body-range 4742-6000 \
   --block-size 500 --fragment-span 300 --bg-error-rate 0.01 \
-  --out TaFT-B1_lowdepth_calls.tsv \
-  --posterior-out TaFT-B1_lowdepth_posteriors.tsv \
-  --gc-profile-out TaFT-B1_lowdepth_gc_profile.tsv
+  --out TaFT-B1_calls.tsv \
+  --posterior-out TaFT-B1_posteriors.tsv \
+  --gc-profile-out TaFT-B1_gc_profile.tsv
 ```
 
 `estimate_copy_lowdepth.py` uses Python's standard library only:
 - When `--anchor-panel` is supplied, automatically flags and excludes monosomic/trisomic or large-SV aneuploid chromosomes (`aneuploid_chroms=...`) from the single-copy baseline so chromosomal copy changes do not bias normalization or inflate dispersion.
-- Fits an Empirical Bayes GC-stratified single-copy depth curve and decomposes anchor residual variance into Compound-Poisson Fano inflation `phi_overlap_est` (e.g. short-insert PE R1–R2 overlap or read duplicates) plus multiplicative NB dispersion `alpha_anchor_nb` (`Var(Y) = phi * mu + alpha_nb * mu^2`), preventing low-depth variance over-inflation at higher copy numbers (`C >= 2`).
-- Aggregates target k-mers into non-overlapping spatial blocks (avoiding read-overlap likelihood overconfidence), includes an explicit background error floor for `C = 0`, flags suspected `-ci2` databases, and outputs calibrated MAP integer calls (`copy_call`), posterior probabilities (`posterior_prob`), Bayes factors (`log10_bayes_factor`), confidence tiers (`HIGH`/`MEDIUM`/`LOW`), and full discrete posteriors (`--posterior-out`) for optional downstream haplotype/LD imputation.
+- Fits an Empirical Bayes GC-stratified single-copy depth curve and decomposes anchor residual variance into Compound-Poisson Fano inflation `phi_overlap_est` (e.g. short-insert PE R1–R2 overlap or read duplicates) plus multiplicative NB dispersion `alpha_anchor_nb` (`Var(Y) = phi * mu + alpha_nb * mu^2`), numerically safe up to high-depth (`>= 10x–30x`) libraries and avoiding false `-ci2` flags at high depth.
+- **High-depth outlier-block masking** (active by default when block count `>= 8` and expected fragments per block `>= 6.0`; disable via `--no-outlier-block-filter`): detects and masks isolated SNP/InDel/TE drop-out blocks (`< 0.25x` median) or unannotated repeat-spike blocks (`> 2.5x` median) with quasi-NB `|Z| >= 3.0`, preventing non-coding flank polymorphism from biasing 5x/10x+ repeat-unit estimates while remaining inactive at low depth (`~1x`) to prevent truncation bias.
+- **`gene_body` vs `unit_flank` dual-region concordance check** (enabled via `--gene-body-range START-END` or a `region` column in `--target-panel`): independently estimates gene-body and flanking repeat-unit copy numbers (`copy_estimate_gene`, `copy_estimate_flank`, `region_diff_z`). Under default `--region-policy auto`, concordant samples merge the full repeat unit (`full_unit`) for maximum precision, whereas samples with significant boundary discordance (`|diff| > 0.45` and `|Z| >= 3.0`, e.g. an uncharacterized shorter tandem repeat unit) automatically fall back to `gene_body_fallback` and emit `unit_boundary_discordant(...)` in `qc_flags` (guarded by `--min-gene-eff-frags 5.0` so short genes at ~1x remain merged).
+- Aggregates target k-mers into non-overlapping spatial blocks (avoiding read-overlap likelihood overconfidence), includes an explicit background error floor for `C = 0`, and outputs calibrated MAP integer calls (`copy_call`), posterior probabilities (`posterior_prob`), Bayes factors (`log10_bayes_factor`), confidence tiers (`HIGH`/`MEDIUM`/`LOW`), and full discrete posteriors (`--posterior-out`).
 
 ### 5. Alignment-free flanking SNP / haplotype LD joint genotyping (optional for ~0.5x–1x populations)
 
@@ -430,7 +433,7 @@ python3 src/joint_ld_cn_genotype.py \
 | `src/query_panel_kmc_mmap.py` | Fast `query_mmap` panel lookup against single or batch sample KMC databases (with optional joint-panel membership splitting) |
 | `src/estimate_depth_from_realcount_nb.py` | Estimate marker NB parameters and joint single-copy depth |
 | `src/estimate_copy_from_realcount_depth.sh` | Estimate integer and continuous copy numbers from target counts and single-copy depth |
-| `src/estimate_copy_lowdepth.py` | Low-depth (~1x) GC-corrected, chromosome-robust, Compound-Poisson-NB block-level Bayesian copy-number caller |
+| `src/estimate_copy_lowdepth.py` | Unified (1x/5x/10x+) GC-corrected, chromosome-robust, Compound-Poisson-NB block-level Bayesian caller with outlier-block masking and `gene_body`/`unit_flank` boundary concordance fallback |
 | `src/call_flanking_snps_kmc.py` | Alignment-free flanking SNP allele k-mer `PL` caller directly from sample KMC databases via `query_mmap` |
 | `src/joint_ld_cn_genotype.py` | Joint Bayesian copy-number caller combining TKCN k-mer likelihoods with two-sided Li & Stephens flanking SNP/haplotype LD |
 
