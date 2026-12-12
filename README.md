@@ -337,17 +337,48 @@ For NB input formats, output columns, and model details, consult `src/estimate_d
 
 ### 4. Unified GC-corrected, anchor-normalized, block-level Bayesian calling (1x / 5x / 10x+)
 
-This unified protocol applies to low-depth (~1x), medium-depth (5x), and high-depth (10x–30x+) WGS. It replaces small single-copy gene baselines with a genome-wide, spatially spaced (`>= 100 kb`), GC-balanced single-copy anchor panel, and supports both gene-body panels and full conserved repeat-unit panels (with built-in outlier-block masking and `gene_body` vs `unit_flank` boundary concordance checking):
+This unified protocol applies to low-depth (~1x), medium-depth (5x), and high-depth (10x–30x+) WGS. It replaces small single-copy gene baselines with a genome-wide, spatially spaced (`>= 100 kb`), GC-balanced single-copy anchor panel, and supports both gene-body panels and full conserved repeat-unit panels (with built-in outlier-block masking and `gene_body` vs `unit_flank` boundary concordance checking).
+
+> **Note on panel QC**: Both gene-body and full repeat-unit panels **must** pass `src/filter_target_specific_kmers.py` (with `--anchor-fasta`) before querying, because `estimate_copy_lowdepth.py` requires the anchored coordinates (`anchor_start`, `anchor_end`) in `.panel.tsv` for spatial blocking and `--gene-body-range` concordance checks, and QC removes extreme-GC / homopolymer / low-complexity / simple-repeat k-mers. Because spatial autocorrelation is explicitly handled by non-overlapping 500 bp blocks, use **`--min-spacing 0`** to retain full coverage across the unit.
 
 ```bash
-# 1) Build pan-genome-verified single-copy anchors (once per reference panel)
+# 0) (Recommended for short or highly homologous genes) Auto-extract conserved full repeat units
+#    across the pan-genome from gene-body coordinates (pure Python stdlib, uses FASTA .fai)
+python3 src/extract_repeat_units.py \
+  --references references.tsv \
+  --gene-regions gene_body_regions.tsv \
+  --anchor-genome CS \
+  --out-dir target_7B/repeat_units
+# Outputs:
+#   target_7B/repeat_units/split_fasta/        -> shared_kmers_memory.py --input-dir
+#   target_7B/repeat_units/target_regions.tsv  -> bowtie_shared_specific.py --regions
+#   target_7B/repeat_units/anchor_unit.fasta   -> filter_target_specific_kmers.py --anchor-fasta
+#   target_7B/repeat_units/summary.json        -> recommended_gene_body_range (e.g. "4617-5874")
+
+# 1) Build the quality-filtered repeat-unit panel (.panel.fa & .panel.tsv, with --min-spacing 0)
+python3 src/shared_kmers_memory.py \
+  --input-dir target_7B/repeat_units/split_fasta \
+  --target-id TaFTB1_7B_unit -k 31 --out-dir target_7B/shared_unit
+# (Prepare targets_unit.tsv pointing to target_7B/shared_unit/TaFTB1_7B_unit_shared.k31.tsv)
+python3 src/bowtie_shared_specific.py \
+  --targets targets_unit.tsv --references references.tsv \
+  --regions target_7B/repeat_units/target_regions.tsv \
+  --out-dir bowtie_specific_unit -t 16
+python3 src/filter_target_specific_kmers.py \
+  bowtie_specific_unit/TaFTB1_7B_unit.shared-specific.tsv \
+  --out-prefix target_7B/TaFTB1_7B_12kb.panel \
+  --anchor-fasta target_7B/repeat_units/anchor_unit.fasta \
+  --min-spacing 0 \
+  --id-prefix TaFTB1_7B_12kb
+
+# 2) Build pan-genome-verified single-copy anchors (once per reference panel)
 python3 src/build_single_copy_anchors.py \
   --references references.tsv \
   --primary-genome CS \
   --out-dir single_copy_anchors \
   -k 31 --step 30000 --min-spacing 100000 --max-anchors 50000 -t 16
 
-# 2) Query anchors and target panel against sample KMC databases via query_mmap
+# 3) Query anchors and QC-filtered target panel (.panel.fa) against sample KMC DBs via query_mmap
 python3 src/query_panel_kmc_mmap.py \
   --db-dir sample_kmc --panel single_copy_anchors/single_copy_anchors.k31.fa \
   --out-dir counts_anchors --workers 4
@@ -355,13 +386,14 @@ python3 src/query_panel_kmc_mmap.py \
   --db-dir sample_kmc --panel target_7B/TaFTB1_7B_12kb.panel.fa \
   --out-dir counts_target --workers 4
 
-# 3) Unified GC-corrected, chromosome-robust, block-level Bayesian copy-number calling (stdlib only)
+# 4) Unified GC-corrected, chromosome-robust, block-level Bayesian copy-number calling (stdlib only)
+#    Pass recommended_gene_body_range from step 0 summary.json to --gene-body-range
 python3 src/estimate_copy_lowdepth.py \
   --anchor-counts counts_anchors \
   --anchor-panel single_copy_anchors/single_copy_anchors.k31.tsv \
   --target-counts counts_target \
   --target-panel target_7B/TaFTB1_7B_12kb.panel.tsv \
-  --gene-body-range 4742-6000 \
+  --gene-body-range 4617-5874 \
   --block-size 500 --fragment-span 300 --bg-error-rate 0.01 \
   --out TaFT-B1_calls.tsv \
   --posterior-out TaFT-B1_posteriors.tsv \
@@ -418,6 +450,7 @@ python3 src/joint_ld_cn_genotype.py \
 | --- | --- |
 | `src/run_miniport.sh` | Build a miniprot index and generate a GFF for one accession |
 | `src/extract_sequences_by_region.sh` | Extract a combined FASTA and split copy FASTA files by region |
+| `src/extract_repeat_units.py` | Automatically identify and extract conserved full repeat units across a pan-genome (emits `split_fasta/`, `target_regions.tsv`, `anchor_unit.fasta`, and `recommended_gene_body_range`) |
 | `src/shared_kmers_memory.py` | Intersect canonical k-mer sets directly from individual copy FASTAs in memory (retaining only k-mers occurring strictly once per copy) |
 | `src/bowtie_shared_specific.py` | Bowtie1 shared-specific panel construction |
 | `src/build_single_copy_anchors.py` | Build pan-genome-verified, spatially spaced, GC-balanced single-copy anchor panels |

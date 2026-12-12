@@ -339,17 +339,48 @@ NB 输入格式、输出列和模型细节以本目录中的 `src/estimate_depth
 
 ### 4. 统一多深度（1× / 5× / 10×+）GC 校正与分块贝叶斯拷贝数分型
 
-本统一方案适用于低深度（~1×）、中深度（5×）及高深度（10×–30×+）重测序数据：全面采用跨泛基因组验证的稀疏单拷贝锚点 panel（间隔 ≥100 kb、覆盖全染色体与宽 GC 梯度）替代少量单拷贝基因基线，同时支持纯基因体 panel 与完整共有重复单元 panel（并内置 5×/10×+ 异常分块稳健过滤与 `gene_body` vs `unit_flank` 边界一致性自动回退机制）：
+本统一方案适用于低深度（~1×）、中深度（5×）及高深度（10×–30×+）重测序数据：全面采用跨泛基因组验证的稀疏单拷贝锚点 panel（间隔 ≥100 kb、覆盖全染色体与宽 GC 梯度）替代少量单拷贝基因基线，同时支持纯基因体 panel 与完整共有重复单元 panel（并内置 5×/10×+ 异常分块稳健过滤与 `gene_body` vs `unit_flank` 边界一致性自动回退机制）。
+
+> **关于 Panel 质量过滤的说明**：无论是纯基因体还是完整复制单元，`query_panel_kmc_mmap.py` 所用的 `.panel.fa` 与 `estimate_copy_lowdepth.py` 所用的 `.panel.tsv` **均必须经过 `src/filter_target_specific_kmers.py`（配合 `--anchor-fasta`）处理**——既用于剔除极端 GC、长同聚物、低复杂度与简单重复 k-mer，也为 `.panel.tsv` 写入空间分块和 `--gene-body-range` 双区域自检必需的 `anchor_start`/`anchor_end` 锚定坐标。由于分块贝叶斯模型已通过非重叠 500 bp 区块显式消除相邻 k-mer 的读长重叠自相关，过滤时建议设为 **`--min-spacing 0`** 以保留完整覆盖信息。
 
 ```bash
-# 1) 基于泛基因组 Bowtie1 索引构建全基因组稀疏单拷贝锚点 panel（仅需建一次）
+# 0)（短基因/高同源基因推荐）从基因体坐标出发，跨泛基因组自动鉴定并提取共有完整拷贝单元序列
+#    （纯 Python 标准库，直接基于参考基因组 .fai 随机切片，无需外部比对器）
+python3 src/extract_repeat_units.py \
+  --references references.tsv \
+  --gene-regions gene_body_regions.tsv \
+  --anchor-genome CS \
+  --out-dir target_7B/repeat_units
+# 自动产出并无缝衔接后续全部步骤：
+#   target_7B/repeat_units/split_fasta/        -> shared_kmers_memory.py --input-dir
+#   target_7B/repeat_units/target_regions.tsv  -> bowtie_shared_specific.py --regions
+#   target_7B/repeat_units/anchor_unit.fasta   -> filter_target_specific_kmers.py --anchor-fasta
+#   target_7B/repeat_units/summary.json        -> recommended_gene_body_range（如 "4617-5874"）
+
+# 1) 构建经质量过滤的完整拷贝单元 panel（成对产出 .panel.fa 与 .panel.tsv，推荐 --min-spacing 0）
+python3 src/shared_kmers_memory.py \
+  --input-dir target_7B/repeat_units/split_fasta \
+  --target-id TaFTB1_7B_unit -k 31 --out-dir target_7B/shared_unit
+# （准备 targets_unit.tsv 指向 target_7B/shared_unit/TaFTB1_7B_unit_shared.k31.tsv）
+python3 src/bowtie_shared_specific.py \
+  --targets targets_unit.tsv --references references.tsv \
+  --regions target_7B/repeat_units/target_regions.tsv \
+  --out-dir bowtie_specific_unit -t 16
+python3 src/filter_target_specific_kmers.py \
+  bowtie_specific_unit/TaFTB1_7B_unit.shared-specific.tsv \
+  --out-prefix target_7B/TaFTB1_7B_12kb.panel \
+  --anchor-fasta target_7B/repeat_units/anchor_unit.fasta \
+  --min-spacing 0 \
+  --id-prefix TaFTB1_7B_12kb
+
+# 2) 基于泛基因组 Bowtie1 索引构建全基因组稀疏单拷贝锚点 panel（仅需建一次）
 python3 src/build_single_copy_anchors.py \
   --references references.tsv \
   --primary-genome CS \
   --out-dir single_copy_anchors \
   -k 31 --step 30000 --min-spacing 100000 --max-anchors 50000 -t 16
 
-# 2) 通过 query_mmap 分别查询单拷贝锚点与目标 panel（保留 0 计数）
+# 3) 通过 query_mmap 分别查询单拷贝锚点与经质量过滤的目标 panel（.panel.fa，保留 0 计数）
 python3 src/query_panel_kmc_mmap.py \
   --db-dir sample_kmc --panel single_copy_anchors/single_copy_anchors.k31.fa \
   --out-dir counts_anchors --workers 4
@@ -357,13 +388,14 @@ python3 src/query_panel_kmc_mmap.py \
   --db-dir sample_kmc --panel target_7B/TaFTB1_7B_12kb.panel.fa \
   --out-dir counts_target --workers 4
 
-# 3) 统一 GC 校正 + 非整倍体稳健过滤 + 异常分块过滤 + 双区域边界自检贝叶斯分型（仅需 Python 标准库）
+# 4) 统一 GC 校正 + 非整倍体稳健过滤 + 异常分块过滤 + 双区域边界自检贝叶斯分型（仅需 Python 标准库）
+#    --gene-body-range 直接填入步骤 0 summary.json 输出的 recommended_gene_body_range
 python3 src/estimate_copy_lowdepth.py \
   --anchor-counts counts_anchors \
   --anchor-panel single_copy_anchors/single_copy_anchors.k31.tsv \
   --target-counts counts_target \
   --target-panel target_7B/TaFTB1_7B_12kb.panel.tsv \
-  --gene-body-range 4742-6000 \
+  --gene-body-range 4617-5874 \
   --block-size 500 --fragment-span 300 --bg-error-rate 0.01 \
   --out TaFT-B1_calls.tsv \
   --posterior-out TaFT-B1_posteriors.tsv \
@@ -420,6 +452,7 @@ python3 src/joint_ld_cn_genotype.py \
 | --- | --- |
 | `src/run_miniport.sh` | 为一个材料构建 miniprot 索引并生成 GFF |
 | `src/extract_sequences_by_region.sh` | 按区域提取合并 FASTA 和拆分后的拷贝 FASTA |
+| `src/extract_repeat_units.py` | 跨泛基因组自动鉴定并提取共有完整拷贝/重复单元序列（自动输出 `split_fasta/`、`target_regions.tsv`、`anchor_unit.fasta` 及 `recommended_gene_body_range`） |
 | `src/shared_kmers_memory.py` | 直接从独立 copy FASTA 在内存中求 canonical k-mer 交集（仅保留每拷贝恰好出现 1 次的 k-mer） |
 | `src/bowtie_shared_specific.py` | Bowtie1 全部精确命中、区域筛选及跨参考交集，构建 shared-specific panel |
 | `src/build_single_copy_anchors.py` | 构建跨泛基因组验证、空间独立且 GC 均衡的全基因组单拷贝锚点 panel |
