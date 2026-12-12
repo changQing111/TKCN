@@ -1,12 +1,15 @@
 #include "kmc_file.h"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -70,18 +73,45 @@ struct QueryItem {
     uint64 count = 0;
 };
 
+size_t parse_positive_threads(const std::string &val) {
+    if (val.empty()) {
+        throw std::runtime_error("Invalid --threads value: empty");
+    }
+    char *end = nullptr;
+    long parsed = std::strtol(val.c_str(), &end, 10);
+    if (!end || *end != '\0' || parsed < 1) {
+        throw std::runtime_error("Invalid --threads value (must be >= 1): " + val);
+    }
+    return static_cast<size_t>(parsed);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     try {
-        if (argc != 3) {
-            throw std::runtime_error("Usage: query_mmap DB_PREFIX markers.fa");
+        std::vector<std::string> positional;
+        size_t num_threads = 1;
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "-t" || arg == "--threads") {
+                if (i + 1 >= argc) {
+                    throw std::runtime_error("Missing value for " + arg);
+                }
+                num_threads = parse_positive_threads(argv[++i]);
+            } else if (arg.rfind("--threads=", 0) == 0) {
+                num_threads = parse_positive_threads(arg.substr(10));
+            } else {
+                positional.push_back(arg);
+            }
+        }
+        if (positional.size() != 2) {
+            throw std::runtime_error("Usage: query_mmap [-t|--threads N] DB_PREFIX markers.fa");
         }
         std::ios::sync_with_stdio(false);
         std::cin.tie(nullptr);
 
         CSortedMmapKMCFile db;
-        if (!db.OpenForRA(argv[1])) {
+        if (!db.OpenForRA(positional[0])) {
             throw std::runtime_error("Cannot open database");
         }
         CKMCFileInfo info;
@@ -90,7 +120,7 @@ int main(int argc, char **argv) {
         }
         const uint32 klen = info.kmer_length;
 
-        std::ifstream in(argv[2]);
+        std::ifstream in(positional[1]);
         if (!in) {
             throw std::runtime_error("Cannot open query FASTA");
         }
@@ -156,12 +186,39 @@ int main(int argc, char **argv) {
             return a < b;
         });
 
-        for (size_t idx : order) {
-            uint64 count = 0;
-            if (!db.CheckKmer(queries[idx].kmer, count)) {
-                count = 0;
+        // CKMCFile::CheckKmer is read-only after OpenForRA; concurrent threads
+        // dramatically increase I/O queue depth on network/distributed storage.
+        const size_t active_threads = std::min(num_threads, order.size());
+        if (active_threads <= 1) {
+            for (size_t idx : order) {
+                uint64 count = 0;
+                if (!db.CheckKmer(queries[idx].kmer, count)) {
+                    count = 0;
+                }
+                queries[idx].count = count;
             }
-            queries[idx].count = count;
+        } else {
+            std::atomic<size_t> next_pos{0};
+            auto worker = [&]() {
+                while (true) {
+                    size_t pos = next_pos.fetch_add(1, std::memory_order_relaxed);
+                    if (pos >= order.size()) break;
+                    size_t idx = order[pos];
+                    uint64 count = 0;
+                    if (!db.CheckKmer(queries[idx].kmer, count)) {
+                        count = 0;
+                    }
+                    queries[idx].count = count;
+                }
+            };
+            std::vector<std::thread> pool;
+            pool.reserve(active_threads);
+            for (size_t t = 0; t < active_threads; ++t) {
+                pool.emplace_back(worker);
+            }
+            for (auto &th : pool) {
+                th.join();
+            }
         }
 
         // Emit results in original FASTA order for full backward compatibility.

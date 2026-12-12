@@ -288,10 +288,15 @@ def atomic_write_lines(path, lines_iter):
         raise
 
 
-def run_query_mmap(query_mmap_bin, db_prefix, panel_fasta, raw_out=None):
+def run_query_mmap(
+    query_mmap_bin, db_prefix, panel_fasta, raw_out=None, query_threads=1
+):
     """Run query_mmap and return (counts_by_canonical_kmer, metadata_dict)."""
     start = time.monotonic()
-    cmd = [str(query_mmap_bin), str(db_prefix), str(panel_fasta)]
+    cmd = [str(query_mmap_bin)]
+    if query_threads and query_threads > 1:
+        cmd.extend(["--threads", str(query_threads)])
+    cmd.extend([str(db_prefix), str(panel_fasta)])
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -445,6 +450,44 @@ def planned_output_paths(sample, args, gene_roles):
     return paths
 
 
+def sample_outputs_complete(sample, args, gene_roles):
+    paths = planned_output_paths(sample, args, gene_roles)
+    return bool(paths) and all(p.is_file() and p.stat().st_size > 0 for p in paths)
+
+
+def summarize_existing_sample(sample, db_prefix, args, gene_roles):
+    written = 0
+    nonzero = 0
+    zero = 0
+    paths = planned_output_paths(sample, args, gene_roles)
+    count_paths = [p for p in paths if not p.name.endswith(".query_mmap.tsv")]
+    for p in count_paths:
+        with p.open() as handle:
+            for line in handle:
+                parts = line.strip().split("\t")
+                if len(parts) >= 2:
+                    written += 1
+                    try:
+                        if int(parts[1]) > 0:
+                            nonzero += 1
+                        else:
+                            zero += 1
+                    except ValueError:
+                        pass
+    return {
+        "sample": sample,
+        "db_prefix": str(db_prefix),
+        "panel_kmers": written if not args.membership else -1,
+        "written_kmers": written,
+        "nonzero_kmers": nonzero,
+        "zero_kmers": zero,
+        "stored_min_count": -1,
+        "counter_bytes": -1,
+        "saturated_kmers": 0,
+        "elapsed_seconds": "0.0000",
+    }
+
+
 def process_one_sample(
     sample, db_prefix, query_mmap_bin, panel_fasta, args, gene_kmers, gene_roles
 ):
@@ -454,7 +497,13 @@ def process_one_sample(
     elif args.save_raw:
         raw_out = Path(args.out_dir) / "raw" / (sample + ".query_mmap.tsv")
 
-    counts, meta = run_query_mmap(query_mmap_bin, db_prefix, panel_fasta, raw_out=raw_out)
+    counts, meta = run_query_mmap(
+        query_mmap_bin,
+        db_prefix,
+        panel_fasta,
+        raw_out=raw_out,
+        query_threads=getattr(args, "query_threads", 1),
+    )
 
     if meta["stored_min_count"] > 1 and meta["zero_kmers"] > 0 and not args.nonzero_only:
         sys.stderr.write(
@@ -616,6 +665,24 @@ def parse_args(argv=None):
         help="Parallel worker threads for batch mode (default: 4).",
     )
     parser.add_argument(
+        "-t",
+        "--query-threads",
+        type=int,
+        default=1,
+        help=(
+            "Concurrent lookup threads inside each query_mmap process "
+            "(default: 1; use 16-64 on network storage for large panels)."
+        ),
+    )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help=(
+            "Skip samples whose planned output files already exist and are "
+            "non-empty (resume interrupted batch runs)."
+        ),
+    )
+    parser.add_argument(
         "-f",
         "--force",
         action="store_true",
@@ -628,6 +695,10 @@ def main(argv=None):
     args = parse_args(argv)
     if args.workers < 1:
         raise SystemExit("ERROR: --workers must be >= 1")
+    if args.query_threads < 1:
+        raise SystemExit("ERROR: --query-threads must be >= 1")
+    if args.skip_existing and args.force:
+        raise SystemExit("ERROR: --skip-existing cannot be combined with --force")
     if args.split_by_role and not args.membership:
         raise SystemExit("ERROR: --split-by-role requires --membership")
 
@@ -666,53 +737,95 @@ def main(argv=None):
     elif batch_mode:
         summary_path = Path(args.out_dir) / "query_summary.tsv"
 
-    if not args.force:
-        existing = []
-        for sample, _ in samples:
-            for out_path in planned_output_paths(sample, args, gene_roles):
-                if out_path.exists():
-                    existing.append(out_path)
-        if summary_path is not None and summary_path.exists():
-            existing.append(summary_path)
-        if existing:
-            preview = ", ".join(str(p) for p in existing[:5])
-            raise SystemExit(
-                "ERROR: output already exists ({}{}). Use --force to overwrite.".format(
-                    preview, " ..." if len(existing) > 5 else ""
+    skipped_rows = {}
+    pending_samples = []
+    if args.skip_existing:
+        for sample, db_prefix in samples:
+            if sample_outputs_complete(sample, args, gene_roles):
+                skipped_rows[sample] = summarize_existing_sample(
+                    sample, db_prefix, args, gene_roles
+                )
+            else:
+                pending_samples.append((sample, db_prefix))
+        if skipped_rows:
+            sys.stderr.write(
+                "Skipping {}/{} already-completed samples ({} remaining)\n".format(
+                    len(skipped_rows), len(samples), len(pending_samples)
                 )
             )
-
-    with tempfile.TemporaryDirectory(prefix="tkcn_query_mmap_") as tmp_dir:
-        panel_fasta = prepare_panel_fasta(args.panel, tmp_dir)
-
-        def worker(item):
-            sample, db_prefix = item
-            return process_one_sample(
-                sample,
-                db_prefix,
-                query_mmap_bin,
-                panel_fasta,
-                args,
-                gene_kmers,
-                gene_roles,
-            )
-
-        results = []
-        if len(samples) == 1 or args.workers == 1:
-            for idx, item in enumerate(samples, start=1):
-                results.append(worker(item))
-                if len(samples) > 1 and (idx % 20 == 0 or idx == len(samples)):
-                    sys.stderr.write(
-                        "Queried {}/{} samples\n".format(idx, len(samples))
+            sys.stderr.flush()
+    else:
+        pending_samples = list(samples)
+        if not args.force:
+            existing = []
+            for sample, _ in samples:
+                for out_path in planned_output_paths(sample, args, gene_roles):
+                    if out_path.exists():
+                        existing.append(out_path)
+            if summary_path is not None and summary_path.exists():
+                existing.append(summary_path)
+            if existing:
+                preview = ", ".join(str(p) for p in existing[:5])
+                raise SystemExit(
+                    "ERROR: output already exists ({}{}). Use --force to overwrite.".format(
+                        preview, " ..." if len(existing) > 5 else ""
                     )
-        else:
-            with ThreadPoolExecutor(max_workers=min(args.workers, len(samples))) as pool:
-                for idx, row in enumerate(pool.map(worker, samples), start=1):
-                    results.append(row)
-                    if idx % 20 == 0 or idx == len(samples):
+                )
+
+    computed_rows = {}
+    if pending_samples:
+        with tempfile.TemporaryDirectory(prefix="tkcn_query_mmap_") as tmp_dir:
+            panel_fasta = prepare_panel_fasta(args.panel, tmp_dir)
+
+            def worker(item):
+                sample, db_prefix = item
+                return process_one_sample(
+                    sample,
+                    db_prefix,
+                    query_mmap_bin,
+                    panel_fasta,
+                    args,
+                    gene_kmers,
+                    gene_roles,
+                )
+
+            if len(pending_samples) == 1 or args.workers == 1:
+                for idx, item in enumerate(pending_samples, start=1):
+                    row = worker(item)
+                    computed_rows[row["sample"]] = row
+                    if len(pending_samples) > 1 and (
+                        idx % 10 == 0 or idx == len(pending_samples)
+                    ):
                         sys.stderr.write(
-                            "Queried {}/{} samples\n".format(idx, len(samples))
+                            "Queried {}/{} remaining samples ({}/{} total)\n".format(
+                                idx,
+                                len(pending_samples),
+                                len(skipped_rows) + idx,
+                                len(samples),
+                            )
                         )
+                        sys.stderr.flush()
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=min(args.workers, len(pending_samples))
+                ) as pool:
+                    for idx, row in enumerate(pool.map(worker, pending_samples), start=1):
+                        computed_rows[row["sample"]] = row
+                        if idx % 10 == 0 or idx == len(pending_samples):
+                            sys.stderr.write(
+                                "Queried {}/{} remaining samples ({}/{} total)\n".format(
+                                    idx,
+                                    len(pending_samples),
+                                    len(skipped_rows) + idx,
+                                    len(samples),
+                                )
+                            )
+                            sys.stderr.flush()
+
+    results = [
+        skipped_rows[sample] if sample in skipped_rows else computed_rows[sample]
+        for sample, _ in samples
+    ]
 
     if summary_path is not None:
         fields = [

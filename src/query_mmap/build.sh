@@ -37,7 +37,7 @@ if "$cxx" -x c++ -std=c++14 -static-libstdc++ -static-libgcc -o /dev/null - <<< 
   extra_flags=(-static-libstdc++ -static-libgcc)
 fi
 
-"$cxx" -O3 -std=c++14 \
+"$cxx" -O3 -std=c++14 -pthread \
   "${extra_flags[@]}" \
   -I "$script_dir/mmap_api" \
   "$script_dir/query_mmap.cpp" \
